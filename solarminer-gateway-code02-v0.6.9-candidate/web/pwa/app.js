@@ -3336,7 +3336,7 @@ $("#owner-nav-item").addEventListener("click", () => selectOwnerTab(activeOwnerT
 let gatewayConsoleRefreshInFlight = false;
 let gatewayConsoleServices = {};
 const gatewayConsoleServiceLabels = {
-  gateway: "SolarMiner Gateway", nginx: "Nginx", tailscale: "Tailscale",
+  gateway: "SolarMiner Gateway", solarminer_intelligence: "SolarMiner Intelligence", intelligence: "SolarMiner Intelligence", nginx: "Nginx", tailscale: "Tailscale",
   gateway_watchdog: "Watchdog",
   daily_update_check: "Verificação diária de atualizações",
   privileged_update_broker: "Broker de atualização privilegiado",
@@ -3432,6 +3432,7 @@ let gatewayConsoleLogs = "";
 const gatewayConsoleErrorPattern = /\b(error|err|failed|failure|fatal|emerg|critical|exception|traceback)\b|\[emerg\]/i;
 const gatewayConsoleServicePatterns = {
   gateway: /solarminer[-_ ]gateway|uvicorn|fastapi/i,
+  intelligence: /solarminer[-_ ]intelligence|openclaude|ollama|intelligence_trace/i,
   nginx: /nginx|current nginx configuration validation/i,
   tailscale: /tailscale|tailscale-cert/i,
   updates: /solarminer-update|recovery|rollback|preflight|update-apply|broker/i,

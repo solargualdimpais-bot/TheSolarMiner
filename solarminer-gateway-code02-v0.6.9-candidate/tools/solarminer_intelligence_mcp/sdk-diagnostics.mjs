@@ -1,4 +1,5 @@
-import { appendFileSync, closeSync, fchmodSync, fstatSync, openSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { appendFileSync, closeSync, fchmodSync, fstatSync, fsyncSync, mkdirSync, openSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 const LOG_PATH = process.env.SOLARMINER_INTELLIGENCE_DIAGNOSTICS_LOG || '/var/log/solarminer-intelligence/diagnostics.log';
 const MAX_BYTES = 10 * 1024 * 1024;
@@ -47,6 +48,7 @@ export function sanitizeSdkError(error) {
 export function writeIntelligenceDiagnostic({ diagnosticId = null, stage = 'unknown', durationMs = 0,
   source = 'openclaude_sdk', error } = {}) {
   try {
+    mkdirSync(dirname(LOG_PATH), { recursive: true, mode: 0o750 });
     rotateIfNeeded();
     const context = globalThis[CONTEXT_KEY] || {};
     const safeId = typeof diagnosticId === 'string' && /^[0-9a-f-]{36}$/i.test(diagnosticId)
@@ -62,9 +64,15 @@ export function writeIntelligenceDiagnostic({ diagnosticId = null, stage = 'unkn
       if (!fstatSync(descriptor).isFile()) return;
       fchmodSync(descriptor, 0o600);
       appendFileSync(descriptor, line, { encoding: 'utf8' });
+      fsyncSync(descriptor);
     } finally { closeSync(descriptor); }
-  } catch {
+  } catch (writeError) {
     // Diagnostics are best-effort and must never change inference behavior.
+    try {
+      const code = typeof writeError?.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(writeError.code)
+        ? writeError.code : 'UNKNOWN';
+      process.stderr.write(`${JSON.stringify({ event: 'intelligence_diagnostic_write_failed', error_code: code })}\n`);
+    } catch { /* Logging failure must never change inference behavior. */ }
   }
 }
 
@@ -72,8 +80,13 @@ export function installOpenClaudeErrorHook() {
   try {
     globalThis[SDK_HOOK_KEY] = error => {
       const context = globalThis[CONTEXT_KEY] || {};
+      const safeError = sanitizeSdkError(error);
+      try {
+        process.stderr.write(`${JSON.stringify({ event: 'intelligence_trace_sdk_exception',
+          diagnostic_id: context.diagnosticId || null, stage: context.stage || 'sdk_internal_error', error: safeError })}\n`);
+      } catch { /* Console diagnostics must never interfere with the SDK. */ }
       writeIntelligenceDiagnostic({ diagnosticId: context.diagnosticId, stage: context.stage || 'sdk_internal_error',
-        durationMs: context.startedAt ? Date.now() - context.startedAt : 0, source: 'openclaude_sdk_exception', error });
+        durationMs: context.startedAt ? Date.now() - context.startedAt : 0, source: 'openclaude_sdk_exception', error: safeError });
     };
   } catch { /* Error reporting must not interfere with the SDK. */ }
 }

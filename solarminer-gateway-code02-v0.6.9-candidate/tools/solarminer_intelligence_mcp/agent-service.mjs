@@ -30,13 +30,95 @@ const allowedTools = new Set([
 ]);
 const developmentValidationTool = 'mcp__solarminer__solarminer_validate_intelligence_workspace';
 const developmentFileTools = new Set(['Read', 'Edit', 'Write', 'Glob', 'Grep']);
+const TRACE_CONTENT_PREVIEWS = process.env.SOLARMINER_INTELLIGENCE_TRACE_CONTENT === '1';
 let active = false;
+let activeDiagnosticId = null;
 let requestCount = 0;
 let windowStartedAt = Date.now();
 const requestDiagnostics = new Map();
 
+function appendRequestDiagnosticEvent(requestId, event, details = {}) {
+  const entry = typeof requestId === 'string' ? requestDiagnostics.get(requestId) : null;
+  if (!entry) return;
+  const safeEvent = /^[a-z0-9_]{1,48}$/.test(event) ? event : 'unknown_event';
+  const safeDetails = {};
+  for (const [key, value] of Object.entries(details)) {
+    if (!['sdk_type', 'sdk_subtype', 'provider_endpoint', 'http_status', 'latency_ms', 'content_type',
+      'text_blocks', 'text_chars', 'content_block_types', 'tool_uses', 'tool_results', 'stop_reason',
+      'duration_ms', 'duration_api_ms', 'error_type', 'error_code', 'stream_bytes', 'stream_chunks',
+      'first_byte_ms', 'reasoning_chars', 'provider_done', 'timeout_ms', 'content_preview'].includes(key)) continue;
+    if (key === 'content_preview' && typeof value === 'string' && TRACE_CONTENT_PREVIEWS) safeDetails[key] = sanitizeSdkError(value).message.replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 240);
+    else if (key === 'provider_done' && typeof value === 'boolean') safeDetails[key] = value;
+    else if (typeof value === 'string') safeDetails[key] = value.replace(/[^a-zA-Z0-9_./;=+-]/g, '').slice(0, 96);
+    else if (Number.isFinite(value)) safeDetails[key] = Math.max(0, Math.min(key === 'stream_bytes' ? 1000000000 : key === 'stream_chunks' ? 1000000 : 3600000, Math.floor(value)));
+    else if (Array.isArray(value)) safeDetails[key] = value.filter(item => typeof item === 'string' && /^[a-z_]{1,32}$/.test(item)).slice(0, 16);
+  }
+  const record = { elapsed_ms: Math.max(0, Date.now() - entry.startedAt), event: safeEvent, ...safeDetails };
+  entry.events.push(record);
+  if (entry.events.length > 64) entry.events.splice(0, entry.events.length - 64);
+  entry.updatedAt = Date.now();
+  console.info(JSON.stringify({ event: 'intelligence_trace', diagnostic_id: requestId, ...record }));
+}
+
+function providerMessagePreview(body) {
+  if (typeof body !== 'string' || body.length > 8_000_000) return '';
+  try {
+    const messages = JSON.parse(body)?.messages;
+    if (!Array.isArray(messages)) return '';
+    return messages.filter(message => ['user', 'assistant'].includes(message?.role)).slice(-2).map(message => {
+      const content = typeof message.content === 'string' ? message.content
+        : Array.isArray(message.content) ? message.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join(' ')
+          : '';
+      return content ? `${message.role}: ${sanitizeSdkError(content).message.replace(/[\r\n\t]+/g, ' ').slice(0, 180)}` : '';
+    }).filter(Boolean).join(' | ').slice(0, 420);
+  } catch { return ''; }
+}
+
+async function providerRequestPreview(input, init) {
+  let body = init?.body;
+  if (typeof body !== 'string' && input instanceof Request && TRACE_CONTENT_PREVIEWS) {
+    try { body = await input.clone().text(); } catch { return ''; }
+  }
+  return providerMessagePreview(body);
+}
+
+function providerStreamText(line, endpoint) {
+  try {
+    const raw = endpoint === '/api/chat' ? line : line.startsWith('data: ') ? line.slice(6) : '';
+    if (!raw || raw === '[DONE]') return '';
+    const data = JSON.parse(raw);
+    if (endpoint === '/api/chat') return typeof data?.message?.content === 'string' ? data.message.content : '';
+    return (data?.choices || []).map(choice => choice?.delta?.content).filter(value => typeof value === 'string').join('');
+  } catch { return ''; }
+}
+
+function providerStreamReasoningChars(line, endpoint) {
+  try {
+    const raw = endpoint === '/api/chat' ? line : line.startsWith('data: ') ? line.slice(6) : '';
+    if (!raw || raw === '[DONE]') return 0;
+    const data = JSON.parse(raw);
+    if (endpoint === '/api/chat') return typeof data?.message?.thinking === 'string' ? data.message.thinking.length : 0;
+    return (data?.choices || []).reduce((sum, choice) => sum + (typeof choice?.delta?.reasoning_content === 'string' ? choice.delta.reasoning_content.length : 0), 0);
+  } catch { return 0; }
+}
+
+function providerStreamCompletion(line, endpoint) {
+  try {
+    const raw = endpoint === '/api/chat' ? line : line.startsWith('data: ') ? line.slice(6) : '';
+    if (!raw || raw === '[DONE]') return { done: raw === '[DONE]' };
+    const data = JSON.parse(raw);
+    if (endpoint === '/api/chat') return {
+      ...(data?.done === true ? { done: true } : {}),
+      ...(typeof data?.done_reason === 'string' ? { finishReason: data.done_reason } : {}),
+    };
+    const choice = data?.choices?.[0];
+    return { ...(choice?.finish_reason !== undefined ? { finishReason: choice.finish_reason } : {}) };
+  } catch { return {}; }
+}
+
 function updateRequestDiagnostic(requestId, { stage, state = 'in_progress', errorType = null, errorCode = null,
-  errorMessage = null, providerHttpStatus = null } = {}) {
+  errorMessage = null, timeoutMs = null, providerHttpStatus = null, providerEndpoint = null, providerRequestMs = null,
+  providerContentType = null, providerContentChars = null, providerFinishReason = null, providerDone = null } = {}) {
   if (typeof requestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(requestId)) return;
   const now = Date.now();
   for (const [key, value] of requestDiagnostics) {
@@ -47,7 +129,7 @@ function updateRequestDiagnostic(requestId, { stage, state = 'in_progress', erro
     entry = { request_id: requestId, state: 'in_progress', stage: 'agent_received', startedAt: now,
       stageStartedAt: now, updatedAt: now, steps: [], mcp_tool_calls: 0, mcp_tool_results: 0,
       mcp_tool_failures: 0, sdk_messages: 0, sdk_assistant_messages: 0, sdk_assistant_text_blocks: 0,
-      sdk_assistant_text_chars: 0, sdk_non_assistant_text_blocks: 0 };
+      sdk_assistant_text_chars: 0, sdk_non_assistant_text_blocks: 0, sdk_event_types: {}, events: [], provider: 'ollama' };
     requestDiagnostics.set(requestId, entry);
   }
   if (stage && stage !== entry.stage) {
@@ -60,10 +142,24 @@ function updateRequestDiagnostic(requestId, { stage, state = 'in_progress', erro
   if (errorType) entry.error_type = String(errorType).slice(0, 64);
   if (errorCode && /^[A-Z0-9_]{1,32}$/.test(errorCode)) entry.error_code = errorCode;
   if (typeof errorMessage === 'string' && errorMessage) entry.error_message = sanitizeSdkError(errorMessage).message;
-  if (Number.isInteger(providerHttpStatus) && providerHttpStatus >= 400 && providerHttpStatus <= 599) {
+  if (Number.isInteger(timeoutMs) && timeoutMs > 0) entry.timeout_ms = Math.min(timeoutMs, 3600000);
+  if (Number.isInteger(providerHttpStatus) && providerHttpStatus >= 100 && providerHttpStatus <= 599) {
     entry.provider_http_status = providerHttpStatus;
   }
+  if (typeof providerEndpoint === 'string' && /^\/(?:api\/chat|v1\/chat\/completions)$/.test(providerEndpoint)) entry.provider_endpoint = providerEndpoint;
+  if (Number.isInteger(providerRequestMs) && providerRequestMs >= 0) entry.provider_request_ms = Math.min(providerRequestMs, 3600000);
+  if (typeof providerContentType === 'string') entry.provider_content_type = providerContentType.split(';', 1)[0].slice(0, 96);
+  if (Number.isInteger(providerContentChars) && providerContentChars >= 0) entry.provider_content_chars = Math.min(providerContentChars, 1000000000);
+  if (typeof providerFinishReason === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(providerFinishReason)) entry.provider_finish_reason = providerFinishReason;
+  if (typeof providerDone === 'boolean') entry.provider_done = providerDone;
   entry.updatedAt = now;
+  appendRequestDiagnosticEvent(requestId, stage || 'diagnostic_update', {
+    ...(providerEndpoint ? { provider_endpoint: providerEndpoint } : {}),
+    ...(providerHttpStatus ? { http_status: providerHttpStatus } : {}),
+    ...(providerRequestMs !== null ? { latency_ms: providerRequestMs } : {}),
+    ...(providerContentType ? { content_type: providerContentType.split(';', 1)[0] } : {}),
+    ...(errorType ? { error_type: errorType } : {}), ...(errorCode ? { error_code: errorCode } : {}),
+  });
   setIntelligenceDiagnosticContext({ diagnosticId: requestId, stage: entry.stage, startedAt: entry.startedAt });
   while (requestDiagnostics.size > 64) {
     const oldest = [...requestDiagnostics.entries()].reduce((a, b) => a[1].startedAt <= b[1].startedAt ? a : b)[0];
@@ -78,6 +174,7 @@ function requestDiagnosticSnapshot(requestId) {
   return { request_id: entry.request_id, state: entry.state, stage: entry.stage,
     error_type: entry.error_type || null, error_code: entry.error_code || null,
     error_message: entry.error_message || null,
+    timeout_ms: entry.timeout_ms ?? null,
     provider_http_status: entry.provider_http_status || null,
     mcp_tool_calls: entry.mcp_tool_calls, mcp_tool_results: entry.mcp_tool_results,
     mcp_tool_failures: entry.mcp_tool_failures, sdk_messages: entry.sdk_messages,
@@ -85,9 +182,162 @@ function requestDiagnosticSnapshot(requestId) {
     sdk_assistant_text_blocks: entry.sdk_assistant_text_blocks,
     sdk_assistant_text_chars: entry.sdk_assistant_text_chars,
     sdk_non_assistant_text_blocks: entry.sdk_non_assistant_text_blocks,
+    sdk_event_types: { ...entry.sdk_event_types }, events: entry.events.slice(-64),
+    provider_endpoint: entry.provider_endpoint || null, provider_http_status: entry.provider_http_status || null,
+    provider_request_ms: entry.provider_request_ms ?? null, provider_content_type: entry.provider_content_type || null,
+    provider_stream_bytes: entry.provider_stream_bytes ?? null, provider_stream_chunks: entry.provider_stream_chunks ?? null,
+    provider_first_byte_ms: entry.provider_first_byte_ms ?? null, provider_reasoning_chars: entry.provider_reasoning_chars ?? null,
+    provider_content_chars: entry.provider_content_chars ?? null, provider_finish_reason: entry.provider_finish_reason || null,
+    provider_done: entry.provider_done ?? null,
     total_elapsed_ms: Math.max(0, now - entry.startedAt),
     stage_elapsed_ms: Math.max(0, now - entry.stageStartedAt), steps: entry.steps.slice(-12) };
 }
+
+function installProviderFetchDiagnostics() {
+  const originalFetch = globalThis.fetch;
+  if (typeof originalFetch !== 'function' || originalFetch.__solarminerDiagnosticWrapper) return;
+  const wrappedFetch = async function(input, init) {
+    const requestId = activeDiagnosticId;
+    const entry = typeof requestId === 'string' ? requestDiagnostics.get(requestId) : null;
+    if (!entry || entry.provider !== 'ollama') return Reflect.apply(originalFetch, this, [input, init]);
+    let url;
+    try { url = new URL(input instanceof Request ? input.url : String(input)); }
+    catch { return Reflect.apply(originalFetch, this, [input, init]); }
+    const method = String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const endpoint = url.pathname.replace(/\/+$/, '');
+    if (method !== 'POST' || !['/api/chat', '/v1/chat/completions'].includes(endpoint)) {
+      return Reflect.apply(originalFetch, this, [input, init]);
+    }
+    const started = Date.now();
+    const messagesPreview = TRACE_CONTENT_PREVIEWS ? await providerRequestPreview(input, init) : '';
+    updateRequestDiagnostic(requestId, { stage: 'sdk_provider_request', providerEndpoint: endpoint });
+    appendRequestDiagnosticEvent(requestId, 'provider_request_payload', { provider_endpoint: endpoint,
+      ...(messagesPreview && TRACE_CONTENT_PREVIEWS ? { content_preview: messagesPreview } : {}) });
+    try {
+      const response = await Reflect.apply(originalFetch, this, [input, init]);
+      const elapsed = Date.now() - started;
+      const failed = response.status >= 400;
+      updateRequestDiagnostic(requestId, { stage: failed ? 'sdk_provider_http_error' : 'sdk_provider_response_headers',
+        providerEndpoint: endpoint, providerHttpStatus: response.status, providerRequestMs: elapsed,
+        providerContentType: response.headers.get('content-type') || '' });
+      appendRequestDiagnosticEvent(requestId, failed ? 'provider_http_error' : 'provider_response_headers', {
+        provider_endpoint: endpoint, http_status: response.status, latency_ms: elapsed,
+        content_type: response.headers.get('content-type') || '',
+      });
+      if (failed) {
+        void response.clone().text().then(body => {
+          appendRequestDiagnosticEvent(requestId, 'provider_http_error_body', {
+            ...(TRACE_CONTENT_PREVIEWS && body ? { content_preview: body.slice(0, 240) } : {}),
+          });
+        }).catch(error => {
+          appendRequestDiagnosticEvent(requestId, 'provider_http_error_body_unreadable', { error_type: sanitizeSdkError(error).name });
+        });
+      }
+      if (response.ok && response.body) {
+        const streamStarted = Date.now();
+        let streamBytes = 0;
+        let streamChunks = 0;
+        let reasoningChars = 0;
+        let contentChars = 0;
+        let providerFinishReason = null;
+        let providerDone = false;
+        let firstByteMs = null;
+        let lineBuffer = '';
+        let streamTextLogged = false;
+        const decoder = new TextDecoder();
+        const observeLine = line => {
+          const cleanLine = line.trim();
+          if (!cleanLine) return;
+          reasoningChars += providerStreamReasoningChars(cleanLine, endpoint);
+          const text = providerStreamText(cleanLine, endpoint);
+          contentChars += text.length;
+          const completion = providerStreamCompletion(cleanLine, endpoint);
+          if (completion.finishReason !== undefined && completion.finishReason !== null) providerFinishReason = String(completion.finishReason).slice(0, 64);
+          if (completion.done === true) providerDone = true;
+          const current = requestDiagnostics.get(requestId);
+          if (current) { current.provider_reasoning_chars = reasoningChars; current.provider_content_chars = contentChars; }
+          if (text && !streamTextLogged) {
+            appendRequestDiagnosticEvent(requestId, 'provider_stream_text_preview', {
+              ...(TRACE_CONTENT_PREVIEWS ? { content_preview: text.slice(0, 240) } : {}),
+            });
+            streamTextLogged = true;
+          }
+        };
+        const reader = response.body.getReader();
+        const observedBody = new ReadableStream({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                lineBuffer += decoder.decode();
+                observeLine(lineBuffer);
+                updateRequestDiagnostic(requestId, { stage: 'sdk_provider_stream_end' });
+                appendRequestDiagnosticEvent(requestId, 'provider_stream_end', { stream_bytes: streamBytes,
+                  stream_chunks: streamChunks, reasoning_chars: reasoningChars, text_chars: contentChars,
+                  ...(providerFinishReason ? { stop_reason: providerFinishReason } : {}), provider_done: providerDone,
+                  ...(firstByteMs !== null ? { first_byte_ms: firstByteMs } : {}) });
+                const current = requestDiagnostics.get(requestId);
+                if (current) { current.provider_stream_bytes = streamBytes; current.provider_stream_chunks = streamChunks;
+                  current.provider_first_byte_ms = firstByteMs; current.provider_reasoning_chars = reasoningChars;
+                  current.provider_content_chars = contentChars; current.provider_finish_reason = providerFinishReason;
+                  current.provider_done = providerDone; }
+                controller.close();
+                return;
+              }
+              if (firstByteMs === null) firstByteMs = Date.now() - streamStarted;
+              streamBytes += value?.byteLength || 0;
+              streamChunks += 1;
+              const current = requestDiagnostics.get(requestId);
+              if (current) {
+                current.provider_stream_bytes = streamBytes;
+                current.provider_stream_chunks = streamChunks;
+                current.provider_first_byte_ms = firstByteMs;
+                current.provider_reasoning_chars = reasoningChars;
+              }
+              lineBuffer += decoder.decode(value, { stream: true });
+              const lines = lineBuffer.split(/\r?\n/);
+              lineBuffer = lines.pop() || '';
+              for (const line of lines) observeLine(line);
+              if (lineBuffer.length > 1_000_000) lineBuffer = lineBuffer.slice(-256_000);
+              controller.enqueue(value);
+            } catch (error) {
+              const safe = sanitizeSdkError(error);
+              updateRequestDiagnostic(requestId, { stage: 'sdk_provider_stream_error', errorType: safe.name,
+                errorCode: typeof error?.code === 'string' ? error.code : null });
+              appendRequestDiagnosticEvent(requestId, 'provider_stream_error', { stream_bytes: streamBytes,
+                stream_chunks: streamChunks, ...(firstByteMs !== null ? { first_byte_ms: firstByteMs } : {}), error_type: safe.name });
+              writeIntelligenceDiagnostic({ diagnosticId: requestId, stage: 'sdk_provider_stream_error',
+                durationMs: Date.now() - streamStarted, source: 'ollama_provider_stream', error });
+              controller.error(error);
+            }
+          },
+          async cancel(reason) {
+            appendRequestDiagnosticEvent(requestId, 'provider_stream_cancelled', { stream_bytes: streamBytes,
+              stream_chunks: streamChunks, ...(firstByteMs !== null ? { first_byte_ms: firstByteMs } : {}) });
+            await reader.cancel(reason);
+          },
+        });
+        const observedResponse = new Response(observedBody, { status: response.status, statusText: response.statusText,
+          headers: response.headers });
+        try { Object.defineProperty(observedResponse, 'url', { value: response.url, configurable: true }); } catch {}
+        return observedResponse;
+      }
+      return response;
+    } catch (error) {
+      const safe = sanitizeSdkError(error);
+      updateRequestDiagnostic(requestId, { stage: 'sdk_provider_transport_error', errorType: safe.name,
+        errorCode: typeof error?.code === 'string' ? error.code : null,
+        providerEndpoint: endpoint, providerRequestMs: Date.now() - started });
+      writeIntelligenceDiagnostic({ diagnosticId: requestId, stage: 'sdk_provider_transport_error',
+        durationMs: Date.now() - started, source: 'ollama_provider_fetch', error });
+      throw error;
+    }
+  };
+  Object.defineProperty(wrappedFetch, '__solarminerDiagnosticWrapper', { value: true });
+  globalThis.fetch = wrappedFetch;
+}
+
+installProviderFetchDiagnostics();
 
 async function persistentSessionId(development = false) {
   await mkdir(cwd, { recursive: true, mode: 0o700 });
@@ -265,6 +515,8 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
   const analysisStartedAt = Date.now();
   setIntelligenceDiagnosticContext({ diagnosticId, stage: 'provider_precheck', startedAt: analysisStartedAt });
   updateRequestDiagnostic(diagnosticId, { stage: 'provider_precheck' });
+  const diagnosticEntry = typeof diagnosticId === 'string' ? requestDiagnostics.get(diagnosticId) : null;
+  if (diagnosticEntry) diagnosticEntry.provider = provider;
   const inference = inferenceConfig(provider);
   if (provider === 'ollama') {
     const local = await localModelStatus();
@@ -284,10 +536,18 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
   if (requestCount >= 30) throw new Error('analysis_hourly_limit_reached');
   requestCount += 1;
   active = true;
+  activeDiagnosticId = diagnosticId;
   const abortController = new AbortController();
   // The 9B local model can take several minutes on CPU. The PWA, Gateway and
   // Nginx use slightly longer deadlines so the model's own timeout is decisive.
-  const timeout = setTimeout(() => abortController.abort(), development ? 20 * 60 * 1000 : 300000);
+  const timeoutMs = development ? 20 * 60 * 1000 : 300000;
+  let timeoutTriggered = false;
+  const timeout = setTimeout(() => {
+    timeoutTriggered = true;
+    updateRequestDiagnostic(diagnosticId, { stage: 'sdk_timeout_abort', errorType: 'InferenceTimeout', errorCode: 'SDK_TIMEOUT', timeoutMs });
+    appendRequestDiagnosticEvent(diagnosticId, 'sdk_timeout_triggered', { timeout_ms: timeoutMs });
+    abortController.abort();
+  }, timeoutMs);
   try {
     updateRequestDiagnostic(diagnosticId, { stage: 'sdk_query_start' });
     const agentQuery = query({
@@ -347,6 +607,8 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
     const text = [];
     updateRequestDiagnostic(diagnosticId, { stage: 'sdk_stream_wait' });
     for await (const message of agentQuery) {
+      const messageType = typeof message?.type === 'string' ? message.type : 'unknown';
+      const messageSubtype = typeof message?.subtype === 'string' ? message.subtype : null;
       if (message?.type === 'result' && Array.isArray(message.errors) && message.errors.length) {
         const errors = message.errors.slice(0, 20);
         const summaries = errors.map(error => sanitizeSdkError(error).message).filter(Boolean);
@@ -356,15 +618,16 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
           errorMessage: summaries.join(' | ') });
       }
       const blocks = Array.isArray(message?.message?.content) ? message.message.content : [];
-      const messageType = typeof message?.type === 'string' ? message.type : '';
       const toolUses = blocks.filter(item => item?.type === 'tool_use').length;
       const toolResultBlocks = blocks.filter(item => item?.type === 'tool_result');
       const toolResults = toolResultBlocks.length;
       const toolFailures = toolResultBlocks.filter(item => item.is_error === true).length;
       const textBlocks = blocks.filter(item => item?.type === 'text' && typeof item.text === 'string');
+      const contentPreview = textBlocks.map(item => item.text).join(' ').slice(0, 240);
       const entry = typeof diagnosticId === 'string' ? requestDiagnostics.get(diagnosticId) : null;
       if (entry) {
         entry.sdk_messages += 1;
+        entry.sdk_event_types[messageType] = (entry.sdk_event_types[messageType] || 0) + 1;
         if (messageType === 'assistant') {
           entry.sdk_assistant_messages += 1;
           entry.sdk_assistant_text_blocks += textBlocks.length;
@@ -373,6 +636,17 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
           entry.sdk_non_assistant_text_blocks += textBlocks.length;
         }
       }
+      appendRequestDiagnosticEvent(diagnosticId, 'sdk_event_received', {
+        sdk_type: messageType, ...(messageSubtype ? { sdk_subtype: messageSubtype } : {}),
+        content_block_types: [...new Set(blocks.map(item => typeof item?.type === 'string' ? item.type : 'unknown'))],
+        text_blocks: textBlocks.length,
+        text_chars: textBlocks.reduce((sum, item) => sum + item.text.length, 0),
+        tool_uses: toolUses, tool_results: toolResults,
+        ...(typeof message?.stop_reason === 'string' ? { stop_reason: message.stop_reason } : {}),
+        ...(Number.isFinite(message?.duration_ms) ? { duration_ms: message.duration_ms } : {}),
+        ...(Number.isFinite(message?.duration_api_ms) ? { duration_api_ms: message.duration_api_ms } : {}),
+        ...(contentPreview && TRACE_CONTENT_PREVIEWS ? { content_preview: contentPreview } : {}),
+      });
       if (entry && toolUses) entry.mcp_tool_calls += toolUses;
       if (entry && toolResults) entry.mcp_tool_results += toolResults;
       if (entry && toolFailures) entry.mcp_tool_failures += toolFailures;
@@ -401,10 +675,12 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
     writeIntelligenceDiagnostic({ diagnosticId, stage: current?.stage || 'sdk_query_exception',
       durationMs: Date.now() - analysisStartedAt, source: 'openclaude_query_exception', error });
     updateRequestDiagnostic(diagnosticId, { state: 'failed', errorType: safeError.name || 'Error',
-      errorCode: typeof error?.code === 'string' ? error.code : null, errorMessage: safeError.message });
+      errorCode: timeoutTriggered ? 'SDK_TIMEOUT' : typeof error?.code === 'string' ? error.code : null,
+      errorMessage: safeError.message });
     throw error;
   } finally {
     clearTimeout(timeout);
+    if (activeDiagnosticId === diagnosticId) activeDiagnosticId = null;
     active = false;
   }
 }
@@ -489,6 +765,9 @@ const server = http.createServer(async (request, response) => {
     }
     const provider = development ? 'ollama' : (body?.provider === undefined ? 'ollama' : body.provider);
     updateRequestDiagnostic(diagnosticId, { stage: 'agent_prompt_received' });
+    appendRequestDiagnosticEvent(diagnosticId, 'agent_prompt_received', {
+      ...(TRACE_CONTENT_PREVIEWS ? { content_preview: prompt.trim().slice(0, 240) } : {}),
+    });
     const result = await runAnalysis(prompt.trim(), { development, provider, diagnosticId });
     updateRequestDiagnostic(diagnosticId, { stage: 'agent_response_ready', state: 'completed' });
     return send(response, 200, result);

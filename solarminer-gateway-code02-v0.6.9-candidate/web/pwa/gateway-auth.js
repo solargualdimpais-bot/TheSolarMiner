@@ -74,7 +74,9 @@ async function gatewayRequest(baseUrl, path, { method = "GET", body, authenticat
       credentials: "omit", cache: "no-store", redirect: "error", signal,
     });
   } catch (error) {
-    throw normalizeGatewayTransportError(error);
+    const normalized = normalizeGatewayTransportError(error);
+    normalized.clientStage = "pwa_fetch_no_response_headers";
+    throw normalized;
   }
   let data = null;
   try { data = await response.json(); } catch { /* HTTP error body may be empty or non-JSON. */ }
@@ -301,7 +303,7 @@ async function intelligenceRequestTraceDiagnosis(requestId, diagnosticFetch = re
   if (typeof requestId !== "string" || !/^[0-9a-f-]{36}$/i.test(requestId)) {
     return "O pedido não tem um Diagnostic ID válido; não é possível correlacionar os registos.";
   }
-  const nginxEvidence = "Registo Nginx de OPTIONS/POST: /var/log/nginx/solarminer-intelligence-access.log; correlacionado pelo Diagnostic ID.";
+  const nginxEvidence = "Registo Nginx: /var/log/nginx/solarminer-intelligence-access.log; o formato regista $arg_diagnostic_id, pelo que OPTIONS e POST são correlacionáveis pelo parâmetro diagnostic_id da URL (o cabeçalho personalizado só segue no POST).";
   const safeFailureLabel = error => {
     const status = Number.isInteger(error?.status) ? `HTTP ${error.status}` : null;
     const name = typeof error?.name === "string" && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(error.name)
@@ -317,20 +319,37 @@ async function intelligenceRequestTraceDiagnosis(requestId, diagnosticFetch = re
   try {
     const trace = await diagnosticFetch(requestId);
     const agentTrace = trace?.agent_trace;
+    const agentState = agentTrace?.state === "running" ? "in_progress" : agentTrace?.state;
     const credentialStatus = agentTrace?.credential_status === "accepted"
       ? "Credencial Gateway → OpenClaude: aceite; coincide com a configuração do agente."
       : agentTrace?.credential_status === "rejected"
         ? "Credencial Gateway → OpenClaude: rejeitada; pode estar dessincronizada ou ausente no agente."
         : "Credencial Gateway → OpenClaude: não confirmada.";
+    const providerEndpoint = ["/api/chat", "/v1/chat/completions"].includes(agentTrace?.provider_endpoint)
+      ? agentTrace.provider_endpoint : null;
+    const sdkEventSummary = agentTrace?.sdk_event_types && typeof agentTrace.sdk_event_types === "object"
+      ? Object.entries(agentTrace.sdk_event_types).filter(([name, count]) => /^[a-z_]{1,32}$/.test(name) && Number.isInteger(count) && count > 0)
+        .map(([name, count]) => `${name}:${count}`).slice(0, 7).join(", ") : "";
+    const eventTrail = Array.isArray(agentTrace?.events)
+      ? agentTrace.events.slice(-12).map(item => item?.event).filter(name => typeof name === "string" && /^[a-z0-9_]{1,48}$/.test(name)).join(" → ") : "";
+    const gatewayTrail = Array.isArray(trace?.steps)
+      ? trace.steps.slice(-8).map(item => item?.stage).filter(name => typeof name === "string" && /^[a-z0-9_]{1,48}$/.test(name)).join(" → ") : "";
+    const providerStream = Number.isFinite(agentTrace?.provider_stream_bytes)
+      ? `; stream recebido ${agentTrace.provider_stream_bytes} bytes em ${Number(agentTrace.provider_stream_chunks) || 0} blocos${Number.isFinite(agentTrace.provider_first_byte_ms) ? `, primeiro bloco em ${agentTrace.provider_first_byte_ms} ms` : ""}${Number.isFinite(agentTrace.provider_reasoning_chars) ? `, reasoning ${agentTrace.provider_reasoning_chars} caracteres` : ""}${Number.isFinite(agentTrace.provider_content_chars) ? `, conteúdo ${agentTrace.provider_content_chars} caracteres` : ""}${agentTrace.provider_finish_reason ? `, motivo de fim ${agentTrace.provider_finish_reason}` : ""}${typeof agentTrace.provider_done === "boolean" ? `, fim do fornecedor ${agentTrace.provider_done ? "confirmado" : "não confirmado"}` : ""}` : "";
     const agentSummary = agentTrace && typeof agentTrace === "object"
-      ? ` ${credentialStatus} OpenClaude: ${String(agentTrace.state || "estado desconhecido")}${agentTrace.stage ? ` na etapa “${String(agentTrace.stage).replace(/_/g, " ")}”` : ""}` +
+      ? ` ${credentialStatus} OpenClaude: ${String(agentState || "estado desconhecido")}${agentTrace.stage ? ` na etapa “${String(agentTrace.stage).replace(/_/g, " ")}”` : ""}` +
+        `${Number.isInteger(agentTrace.timeout_ms) ? `; limite do agente ${Math.round(agentTrace.timeout_ms / 1000)} s` : ""}` +
         `${agentTrace.error_type ? ` (${String(agentTrace.error_type)})` : ""}` +
         `${typeof agentTrace.error_message === "string" && agentTrace.error_message ? `; detalhe: ${agentTrace.error_message.replace(/[\r\n\t]+/g, " ").replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 240)}` : ""}` +
         `${Number.isInteger(agentTrace.provider_http_status) ? `; resposta HTTP do fornecedor ${agentTrace.provider_http_status}` : ""}` +
+        `${providerEndpoint ? `; endpoint do fornecedor ${providerEndpoint}${Number.isInteger(agentTrace.provider_request_ms) ? ` (${agentTrace.provider_request_ms} ms até aos cabeçalhos)` : ""}` : "; endpoint do fornecedor ainda não observado"}` +
+        `${Number.isInteger(agentTrace.provider_http_status) ? `; tipo de resposta ${agentTrace.provider_content_type || "desconhecido"}` : ""}${providerStream}` +
         `${Number.isFinite(agentTrace.mcp_tool_calls) ? `; chamadas MCP iniciadas ${agentTrace.mcp_tool_calls}, resultados ${Number(agentTrace.mcp_tool_results) || 0}, falhas ${Number(agentTrace.mcp_tool_failures) || 0}` : ""}` +
-        `${Number.isFinite(agentTrace.sdk_messages) ? `; SDK: ${agentTrace.sdk_messages} eventos, ${Number(agentTrace.sdk_assistant_text_blocks) || 0} blocos de texto do assistente (${Number(agentTrace.sdk_assistant_text_chars) || 0} caracteres), ${Number(agentTrace.sdk_non_assistant_text_blocks) || 0} blocos de texto de outros eventos` : ""}.`
+        `${Number.isFinite(agentTrace.sdk_messages) ? `; SDK: ${agentTrace.sdk_messages} eventos, ${Number(agentTrace.sdk_assistant_text_blocks) || 0} blocos de texto do assistente (${Number(agentTrace.sdk_assistant_text_chars) || 0} caracteres), ${Number(agentTrace.sdk_non_assistant_text_blocks) || 0} blocos de texto de outros eventos` : ""}` +
+        `${sdkEventSummary ? `; tipos de evento: ${sdkEventSummary}` : ""}${eventTrail ? `; sequência: ${eventTrail}` : ""}.`
       : ` ${credentialStatus} OpenClaude: sem registo correlacionado.`;
-    const withAgent = message => `${message}${agentSummary} ${nginxEvidence}`;
+    const withAgent = message => `${message}${gatewayTrail ? ` Percurso Gateway: ${gatewayTrail.replace(/_/g, " ")}.` : ""}${agentSummary} ${nginxEvidence}`;
+    if (trace?.state === "running") trace.state = "in_progress";
     if (trace?.state === "in_progress") {
       const stage = String(trace.stage || "etapa desconhecida").replace(/_/g, " ");
       return withAgent(`O Gateway recebeu o pedido, mas ainda está a processá-lo na etapa “${stage}” há ${Math.max(1, Math.ceil((trace.stage_elapsed_ms || 0) / 1000))} s. O estado dos componentes ainda não foi confirmado. Referência de diagnóstico: ${requestId}.`);
@@ -371,7 +390,9 @@ function appendIntelligenceRequestFailure(message, error) {
       .replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 120)
     : "";
   const original = status ? `${status}${detail}` : `${name}${errorMessage ? `: ${errorMessage}` : ""}${code ? ` (${code})` : ""}`;
-  return `${message} Falha original da pergunta: ${original}.`;
+  const clientStage = error?.clientStage === "pwa_fetch_no_response_headers"
+    ? " A PWA iniciou o fetch, mas o browser não recebeu cabeçalhos HTTP; só este dado não confirma se o POST chegou ao Gateway." : "";
+  return `${message} Falha original da pergunta: ${original}.${clientStage}`;
 }
 export async function diagnoseGatewayIntelligenceFailure(error, { gatewayUrl = currentGateway, fetchImpl = globalThis.fetch,
   diagnosticFetch = readGatewayIntelligenceRequestDiagnostic, timeoutMs = 3000 } = {}) {

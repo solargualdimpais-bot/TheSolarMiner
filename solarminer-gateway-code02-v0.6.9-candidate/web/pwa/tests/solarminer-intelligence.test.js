@@ -194,8 +194,11 @@ test('Intelligence diagnostics distinguish Gateway transport, API, auth, and boo
     code: 'transport_error', requestId,
   }), { diagnosticFetch: async () => ({ state: 'failed', stage: 'openclaude_agent',
     agent_trace: { state: 'failed', stage: 'sdk_stream_wait', error_type: 'Error', error_message: 'modelo retornou erro interno',
-      provider_http_status: 500, mcp_tool_calls: 1, mcp_tool_results: 2, mcp_tool_failures: 1 } }) });
-  assert.match(agentTrace, /OpenClaude: failed na etapa “sdk stream wait” \(Error\); detalhe: modelo retornou erro interno; resposta HTTP do fornecedor 500; chamadas MCP iniciadas 1, resultados 2, falhas 1/);
+      provider_endpoint: '/api/chat', provider_http_status: 500, provider_content_type: 'text/event-stream',
+      provider_stream_bytes: 0, provider_stream_chunks: 0, provider_content_chars: 0,
+      provider_finish_reason: 'load_error', provider_done: false,
+      mcp_tool_calls: 1, mcp_tool_results: 2, mcp_tool_failures: 1 } }) });
+  assert.match(agentTrace, /OpenClaude: failed na etapa “sdk stream wait” \(Error\); detalhe: modelo retornou erro interno; resposta HTTP do fornecedor 500; endpoint do fornecedor \/api\/chat; tipo de resposta text\/event-stream; stream recebido 0 bytes em 0 blocos, conteúdo 0 caracteres, motivo de fim load_error, fim do fornecedor não confirmado; chamadas MCP iniciadas 1, resultados 2, falhas 1/);
 
   const rejectedTrace = await diagnoseGatewayIntelligenceFailure(Object.assign(new TypeError('Failed to fetch'), {
     code: 'transport_error', requestId,

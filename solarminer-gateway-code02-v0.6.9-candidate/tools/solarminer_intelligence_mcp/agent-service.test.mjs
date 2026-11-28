@@ -246,6 +246,91 @@ test('resident agent distinguishes non-assistant SDK text from a final answer wi
   assert.equal(JSON.stringify(trace).includes('private SDK text'), false);
 });
 
+test('provider and SDK boundary diagnostics correlate Ollama content with emitted assistant text', async t => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'solarminer-intelligence-provider-trace-'));
+  const port = await unusedPort();
+  const ollamaPort = await unusedPort();
+  const mockPath = path.join(temp, 'provider-sdk.mjs');
+  const diagnosticId = 'c3c3c3c3-c3c3-43c3-83c3-c3c3c3c3c3c3';
+  const received = [];
+  const ollama = http.createServer(async (request, response) => {
+    if (request.url === '/api/tags') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ models: [{ name: 'qwen3.5:9b-q4_K_M', model: 'qwen3.5:9b-q4_K_M' }] }));
+      return;
+    }
+    if (request.url === '/api/ps') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"models":[]}');
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    received.push({ url: request.url, body: Buffer.concat(chunks).toString('utf8') });
+    response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    response.end([
+      JSON.stringify({ message: { thinking: 'private reasoning', content: 'Resposta medida' }, done: false }),
+      JSON.stringify({ message: { thinking: '', content: ' final' }, done: true, done_reason: 'stop' }),
+    ].join('\n') + '\n');
+  });
+  ollama.listen(ollamaPort, '127.0.0.1');
+  await once(ollama, 'listening');
+  t.after(() => new Promise(resolve => ollama.close(resolve)));
+  await writeFile(mockPath, `export async function* query({ prompt, options }) {
+    const endpoint = options.env.OPENAI_BASE_URL.replace(/\\/v1$/, '') + '/api/chat';
+    const request = new Request(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: options.model, messages: [{ role: 'user', content: prompt }], stream: true }) });
+    const response = await fetch(request);
+    for await (const chunk of response.body) { void chunk; }
+    yield { type: 'assistant', message: { content: [{ type: 'text', text: 'Resposta medida final' }] } };
+  }\n`);
+  const child = spawn(process.execPath, [service], {
+    env: { ...process.env, SOLARMINER_OPENCLAUDE_SDK: mockPath,
+      SOLARMINER_INTELLIGENCE_PORT: String(port), SOLARMINER_INTELLIGENCE_STATE: path.join(temp, 'state'),
+      SOLARMINER_INTELLIGENCE_DIAGNOSTICS_LOG: path.join(temp, 'diagnostics.log'),
+      SOLARMINER_INTELLIGENCE_TRACE_CONTENT: '1',
+      SOLARMINER_INTELLIGENCE_LOCAL_TOKEN: 'local-agent-test-token-12345678901234567890',
+      SOLARMINER_INTELLIGENCE_TOKEN: 'gateway-service-test-token-12345678901234567890',
+      SOLARMINER_OLLAMA_BASE_URL: `http://127.0.0.1:${ollamaPort}/v1` },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let traceOutput = '';
+  child.stdout.on('data', data => { traceOutput += data.toString(); });
+  child.stderr.on('data', data => { traceOutput += data.toString(); });
+  t.after(async () => {
+    child.kill();
+    if (child.exitCode === null && child.signalCode === null) await once(child, 'exit').catch(() => {});
+    await rm(temp, { recursive: true, force: true });
+  });
+  await waitForHealth(port, child);
+  const response = await fetch(`http://127.0.0.1:${port}/v1/analyze`, {
+    method: 'POST', headers: { authorization: 'Bearer local-agent-test-token-12345678901234567890',
+      'content-type': 'application/json', 'X-SolarMiner-Diagnostic-ID': diagnosticId },
+    body: JSON.stringify({ prompt: 'Pergunta usada para correlacionar.' }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).answer, 'Resposta medida final');
+  assert.equal(received.length, 1);
+  assert.equal(received[0].url, '/api/chat');
+  assert.match(received[0].body, /Pergunta usada para correlacionar/);
+  const trace = await (await fetch(`http://127.0.0.1:${port}/v1/diagnostics/${diagnosticId}`, {
+    headers: { authorization: 'Bearer local-agent-test-token-12345678901234567890' },
+  })).json();
+  assert.equal(trace.provider_endpoint, '/api/chat');
+  assert.equal(trace.provider_http_status, 200);
+  assert.ok(trace.provider_stream_bytes > 0);
+  assert.equal(trace.provider_reasoning_chars, 'private reasoning'.length);
+  assert.equal(trace.provider_content_chars, 'Resposta medida final'.length);
+  assert.equal(trace.provider_finish_reason, 'stop');
+  assert.equal(trace.provider_done, true);
+  assert.equal(trace.sdk_assistant_text_chars, 'Resposta medida final'.length);
+  assert.ok(trace.events.some(event => event.event === 'provider_stream_text_preview'));
+  assert.match(traceOutput, new RegExp(diagnosticId));
+  assert.match(traceOutput, /Pergunta usada para correlacionar/);
+  assert.match(traceOutput, /Resposta medida/);
+  assert.doesNotMatch(traceOutput, /private reasoning/);
+});
+
 test('resident agent reports in-progress using the Gateway diagnostic contract', async t => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'solarminer-intelligence-in-progress-'));
   const port = await unusedPort();

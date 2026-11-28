@@ -18,7 +18,7 @@ UUID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 TAILSCALE_DNS_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.ts\.net$")
 TAILSCALE_AUTH_PATTERN = re.compile(r"^https://login\.tailscale\.com/a/[A-Za-z0-9_-]{6,128}$")
 DIAGNOSTIC_UNITS = (
-    "solarminer-gateway.service", "solarminer-update-check-daily.service",
+    "solarminer-gateway.service", "solarminer-intelligence.service", "solarminer-update-check-daily.service",
     "solarminer-gateway-watchdog.service", "solarminer-gateway-watchdog.timer",
     "solarminer-update-apply@*.service", "solarminer-recovery.service",
     "solarminer-recovery.timer", "solarminer-tailscale-cert.service", "nginx.service",
@@ -40,6 +40,7 @@ OPENAI_KEY_PATTERN = re.compile(r"^sk-[A-Za-z0-9_-]{20,500}$")
 OPENAI_MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 CONSOLE_SERVICES = {
     "solarminer-gateway.service": "gateway",
+    "solarminer-intelligence.service": "solarminer_intelligence",
     "solarminer-gateway-watchdog.timer": "gateway_watchdog",
     "solarminer-recovery.service": "offline_recovery",
     "solarminer-recovery.timer": "offline_recovery_timer",

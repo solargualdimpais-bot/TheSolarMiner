@@ -72,7 +72,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.276"
+PACKAGE_VERSION = "0.6.277"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -160,9 +160,21 @@ def _provider_diagnostic_update(request_id: str | None, *, stage: str | None = N
             entry["http_status"] = http_status
         entry["updated_at"] = utcnow()
         entry["total_elapsed_ms"] = max(0, round((now - entry["started"]) * 1000))
+        if stage:
+            LOG.info("Intelligence trace diagnostic_id=%s stage=%s state=%s elapsed_ms=%d",
+                     request_id, stage[:48], entry.get("state") or "unknown", entry["total_elapsed_ms"])
         if error_type:
             LOG.warning("Intelligence provider diagnostic request_id=%s stage=%s error_type=%s",
                         request_id, entry.get("stage") or "unknown", error_type[:80])
+
+
+def _safe_intelligence_content_preview(value: str) -> str:
+    """Return a short Owner-console preview while removing likely secrets/control chars."""
+    preview = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value)).replace("\r", " ").replace("\n", " ")
+    preview = re.sub(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+", r"\1[REDACTED]", preview)
+    preview = re.sub(r"(?i)(\b(?:password|passwd|token|secret|api[_-]?key|cookie)\b\s*[:=]\s*)[^\s,;]+", r"\1[REDACTED]", preview)
+    preview = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,})\b", "[REDACTED]", preview)
+    return preview[:240]
 
 
 def _provider_diagnostic_snapshot(request_id: str) -> dict[str, Any] | None:
@@ -3606,13 +3618,40 @@ def intelligence_provider_request_diagnostic(
                            "total_elapsed_ms": min(3600000, max(0, int(payload.get("total_elapsed_ms", 0)))) if isinstance(payload.get("total_elapsed_ms", 0), int) else 0,
                            "stage_elapsed_ms": min(3600000, max(0, int(payload.get("stage_elapsed_ms", 0)))) if isinstance(payload.get("stage_elapsed_ms", 0), int) else 0,
                            "steps": []}
+            timeout_ms = payload.get("timeout_ms")
+            agent_trace["timeout_ms"] = min(3600000, max(0, timeout_ms)) if isinstance(timeout_ms, int) and not isinstance(timeout_ms, bool) else None
             for field in ("sdk_messages", "sdk_assistant_messages", "sdk_assistant_text_blocks",
                           "sdk_assistant_text_chars", "sdk_non_assistant_text_blocks"):
                 value = payload.get(field, 0)
                 agent_trace[field] = min(1000000, max(0, value)) if isinstance(value, int) and not isinstance(value, bool) else 0
+            event_types = payload.get("sdk_event_types")
+            allowed_sdk_events = {"assistant", "user", "result", "system", "progress", "tool_progress", "rate_limit_event"}
+            agent_trace["sdk_event_types"] = {
+                key: min(100000, max(0, value))
+                for key, value in event_types.items()
+                if key in allowed_sdk_events and isinstance(value, int) and not isinstance(value, bool)
+            } if isinstance(event_types, dict) else {}
+            endpoint = payload.get("provider_endpoint")
+            agent_trace["provider_endpoint"] = endpoint if endpoint in {"/api/chat", "/v1/chat/completions"} else None
+            status_value = payload.get("provider_http_status")
+            agent_trace["provider_http_status"] = status_value if isinstance(status_value, int) and not isinstance(status_value, bool) and 100 <= status_value <= 599 else None
+            request_ms = payload.get("provider_request_ms")
+            agent_trace["provider_request_ms"] = min(3600000, max(0, request_ms)) if isinstance(request_ms, int) and not isinstance(request_ms, bool) else None
+            for source_field, target_field in (("provider_stream_bytes", "provider_stream_bytes"),
+                                                ("provider_stream_chunks", "provider_stream_chunks"),
+                                                ("provider_first_byte_ms", "provider_first_byte_ms"),
+                                                ("provider_reasoning_chars", "provider_reasoning_chars"),
+                                                ("provider_content_chars", "provider_content_chars")):
+                value = payload.get(source_field)
+                agent_trace[target_field] = min(1000000000, max(0, value)) if isinstance(value, int) and not isinstance(value, bool) else None
+            finish_reason = payload.get("provider_finish_reason")
+            agent_trace["provider_finish_reason"] = finish_reason if isinstance(finish_reason, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", finish_reason) else None
+            agent_trace["provider_done"] = payload.get("provider_done") if isinstance(payload.get("provider_done"), bool) else None
+            content_type = payload.get("provider_content_type")
+            agent_trace["provider_content_type"] = content_type if content_type in {"application/json", "text/event-stream", "application/x-ndjson"} else None
             provider_status = payload.get("provider_http_status")
             agent_trace["provider_http_status"] = provider_status if isinstance(provider_status, int) \
-                and not isinstance(provider_status, bool) and 400 <= provider_status <= 599 else None
+                and not isinstance(provider_status, bool) and 100 <= provider_status <= 599 else None
             raw_steps = payload.get("steps")
             if isinstance(raw_steps, list):
                 agent_trace["steps"] = [
@@ -3621,6 +3660,44 @@ def intelligence_provider_request_diagnostic(
                     if isinstance(item, dict) and isinstance(item.get("stage"), str)
                     and re.fullmatch(r"[a-z0-9_]{1,48}", item["stage"])
                     and isinstance(item.get("duration_ms"), int) and not isinstance(item.get("duration_ms"), bool)]
+            raw_events = payload.get("events")
+            allowed_event_fields = {"elapsed_ms", "event", "sdk_type", "sdk_subtype", "provider_endpoint", "http_status",
+                                    "latency_ms", "content_type", "text_blocks", "text_chars", "content_block_types",
+                                    "tool_uses", "tool_results", "stop_reason", "duration_ms", "duration_api_ms",
+                                    "error_type", "error_code", "stream_bytes", "stream_chunks", "first_byte_ms",
+                                    "reasoning_chars", "provider_done", "timeout_ms"}
+            if isinstance(raw_events, list):
+                safe_events = []
+                for item in raw_events[-64:]:
+                    if not isinstance(item, dict) or set(item) - allowed_event_fields:
+                        continue
+                    event_name = item.get("event")
+                    elapsed = item.get("elapsed_ms")
+                    if not isinstance(event_name, str) or not re.fullmatch(r"[a-z0-9_]{1,48}", event_name):
+                        continue
+                    if isinstance(elapsed, bool) or not isinstance(elapsed, int) or not 0 <= elapsed <= 3600000:
+                        continue
+                    safe_item: dict[str, Any] = {"event": event_name, "elapsed_ms": elapsed}
+                    for key in allowed_event_fields - {"event", "elapsed_ms"}:
+                        value = item.get(key)
+                        if key == "provider_done" and isinstance(value, bool):
+                            safe_item[key] = value
+                        elif key == "provider_done":
+                            continue
+                        elif key == "content_block_types" and isinstance(value, list):
+                            safe_item[key] = [block for block in value[:16] if isinstance(block, str) and re.fullmatch(r"[a-z_]{1,32}", block)]
+                        elif key in {"sdk_type", "sdk_subtype", "provider_endpoint", "content_type", "stop_reason", "error_type", "error_code"} and isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./;=+-]{1,96}", value):
+                            safe_item[key] = value
+                        elif key in {"http_status"} and isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+                            safe_item[key] = value
+                        elif key not in {"http_status", "content_block_types", "sdk_type", "sdk_subtype", "provider_endpoint", "content_type", "stop_reason", "error_type", "error_code"} and isinstance(value, int) and not isinstance(value, bool):
+                            maximum = 1000000000 if key == "stream_bytes" else 1000000 if key == "stream_chunks" else 3600000
+                            if 0 <= value <= maximum:
+                                safe_item[key] = value
+                    safe_events.append(safe_item)
+                agent_trace["events"] = safe_events
+            else:
+                agent_trace["events"] = []
     except (OSError, ValueError, TypeError, TimeoutError, http.client.HTTPException) as exc:
         agent_trace = {"state": "unavailable", "error_type": type(exc).__name__,
                        "credential_status": agent_credential_status}
@@ -3798,6 +3875,13 @@ def intelligence_ask(
     except (ValueError, AttributeError):
         diagnostic_id = None
     _provider_diagnostic_update(diagnostic_id, stage="owner_authenticated", state="running")
+    if diagnostic_id:
+        if os.environ.get("SOLARMINER_INTELLIGENCE_TRACE_CONTENT") == "1":
+            LOG.info("Intelligence trace diagnostic_id=%s stage=gateway_prompt_received prompt_chars=%d prompt_preview=%r",
+                     diagnostic_id, len(payload.prompt), _safe_intelligence_content_preview(payload.prompt))
+        else:
+            LOG.info("Intelligence trace diagnostic_id=%s stage=gateway_prompt_received prompt_chars=%d",
+                     diagnostic_id, len(payload.prompt))
     # Persisted per-user hourly limit bounds accidental loops and cloud spend.
     _provider_diagnostic_update(diagnostic_id, stage="rate_limit_check", state="running")
     window_start = int(time.time()) // 3600 * 3600

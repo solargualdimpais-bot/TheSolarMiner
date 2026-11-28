@@ -754,6 +754,15 @@ def test_intelligence_ask_forwards_only_authenticated_local_request_and_audits_m
                     "sdk_assistant_text_blocks": 1, "sdk_assistant_text_chars": 29,
                     "sdk_non_assistant_text_blocks": 2,
                     "provider_http_status": 500,
+                    "provider_endpoint": "/api/chat", "provider_request_ms": 234,
+                    "provider_content_type": "application/x-ndjson", "provider_stream_bytes": 456,
+                    "provider_stream_chunks": 3, "provider_first_byte_ms": 10,
+                    "provider_reasoning_chars": 40, "provider_content_chars": 29,
+                    "provider_finish_reason": "stop", "provider_done": True, "timeout_ms": 300000,
+                    "sdk_event_types": {"assistant": 1, "result": 1, "unknown_private_type": 100},
+                    "events": [{"elapsed_ms": 20, "event": "provider_stream_end", "stream_bytes": 456,
+                                "stream_chunks": 3, "reasoning_chars": 40, "text_chars": 29,
+                                "stop_reason": "stop", "provider_done": True}],
                 }).encode())
             return SimpleNamespace(status=200, read=lambda _limit: b'{"answer":"Leitura local concluida."}')
 
@@ -789,6 +798,13 @@ def test_intelligence_ask_forwards_only_authenticated_local_request_and_audits_m
     assert diagnostic.json()["agent_trace"]["sdk_assistant_text_blocks"] == 1
     assert diagnostic.json()["agent_trace"]["sdk_non_assistant_text_blocks"] == 2
     assert diagnostic.json()["agent_trace"]["provider_http_status"] == 500
+    assert diagnostic.json()["agent_trace"]["provider_endpoint"] == "/api/chat"
+    assert diagnostic.json()["agent_trace"]["provider_content_chars"] == 29
+    assert diagnostic.json()["agent_trace"]["provider_finish_reason"] == "stop"
+    assert diagnostic.json()["agent_trace"]["provider_done"] is True
+    assert diagnostic.json()["agent_trace"]["timeout_ms"] == 300000
+    assert diagnostic.json()["agent_trace"]["sdk_event_types"] == {"assistant": 1, "result": 1}
+    assert diagnostic.json()["agent_trace"]["events"][0]["event"] == "provider_stream_end"
     assert observed["method"] == "GET"
     assert observed["headers"]["Authorization"] == "Bearer local-client-token-123456789012345678901234567890"
     assert diagnostic.json()["agent_trace"]["credential_status"] == "accepted"
