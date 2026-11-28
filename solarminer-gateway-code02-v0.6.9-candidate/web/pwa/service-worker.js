@@ -1,8 +1,8 @@
-const CACHE_NAME = "the-solar-miner-static-v0.5.207-startup-splash";
+const CACHE_NAME = "the-solar-miner-static-v0.5.208-startup-splash";
 const STATIC_ASSETS = [
   "./", "./index.html", "./styles.css", "./app.js", "./home-startup-cache.js", "./gateway-connection.js", "./qrcode-generator.js",
   "./gateway-auth.js", "./favorite-list.js", "./app-core.js", "./workspace-ui.js", "./demo-mode.js", "./photo-format.js",
-  "./features-v053.js", "./manifest.webmanifest", "./assets/icon.svg",
+  "./features-v053.js", "./manifest.webmanifest", "./assets/icon.svg", "./assets/startup-sun-plasma.png",
   "./assets/icon-192.png", "./assets/icon-512.png", "./assets/heic2any-0.0.4.min.js"
 ];
 const STATIC_PATHS = new Set(STATIC_ASSETS.map(path => new URL(path, self.location.href).pathname));

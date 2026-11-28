@@ -1615,7 +1615,7 @@ function toggleFavoriteDevice(id){
 }
 function renderOverview() {
   if (state.mode !== "SIMULATED") {
-    const updated = state.lastUpdated ? `Atualizado ${currentTimeLabel(state.lastUpdated)}` : "À espera de leituras";
+    const updated = state.lastMeasurementAt ? `Última leitura ${currentTimeLabel(state.lastMeasurementAt)}` : state.lastUpdated ? `Consulta ${currentTimeLabel(state.lastUpdated)} · sem medição atual` : "À espera de leituras";
     return `<div class="page-heading home-page-heading"><div><p class="eyebrow">ENERGIA DA PROPRIEDADE</p><h1>Home</h1></div><div class="date-block"><strong>${esc(state.dataStatus)}</strong><br>${esc(updated)}</div></div><div class="home-weather-row">${renderHomeWeatherCard()}${renderHomeProductionCard()}</div>
       <section class="panel home-favorites"><div class="favorite-heading"><div><p class="eyebrow">CONTROLO RÁPIDO</p><h2>Dispositivos favoritos</h2></div></div>${favoriteDeviceCards()}</section>
       <div class="metric-grid">${liveSolarHomeMetric()}${liveBatteryHomeMetric()}${liveMinerHomeMetric()}${liveReadingMetric("Veículo elétrico", "ev", "↗")}</div>
