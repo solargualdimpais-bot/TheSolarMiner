@@ -170,6 +170,14 @@ function drawStartupEmblem(){
   const startedAt=performance.now();
   const reducedMotion=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches===true;
   let frame=0;
+  let firstFrameConfirmed=false;
+  canvas.addEventListener('webglcontextlost',event=>{
+    event.preventDefault();
+    sun.classList.remove('webgl-ready');
+    sun.classList.add('webgl-unavailable');
+    if(frame)cancelAnimationFrame(frame);
+    frame=0;
+  });
   const render=now=>{
     if(splash.hidden||document.visibilityState==='hidden'){frame=0;return;}
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -178,6 +186,21 @@ function drawStartupEmblem(){
     gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,logoTexture);
     gl.uniform1f(angleLocation,reducedMotion?0:((now-startedAt)/8000)*Math.PI*2);
     gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    if(!firstFrameConfirmed){
+      const pixels=new Uint8Array(canvas.width*canvas.height*4);
+      if(gl.getError()===gl.NO_ERROR){
+        gl.readPixels(0,0,canvas.width,canvas.height,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+      }
+      const hasVisiblePixels=pixels.some((value,index)=>index%4===3&&value>8);
+      if(gl.getError()===gl.NO_ERROR&&hasVisiblePixels){
+        firstFrameConfirmed=true;
+        sun.classList.remove('webgl-unavailable');
+        sun.classList.add('webgl-ready');
+      }else{
+        sun.classList.add('webgl-unavailable');
+        return;
+      }
+    }
     frame=requestAnimationFrame(render);
   };
   const resume=()=>{if(!splash.hidden&&document.visibilityState!=='hidden'&&!frame)frame=requestAnimationFrame(render);};

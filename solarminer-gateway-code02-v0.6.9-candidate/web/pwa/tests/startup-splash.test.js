@@ -17,8 +17,9 @@ test('startup splash welcomes the signed-in user and reports the actual Gateway 
   assert.match(html, /type="module" src="startup-emblem\.js"/);
   assert.match(worker, /assets\/startup-sun-plasma\.png/);
   assert.match(worker, /\.\/startup-emblem\.js/);
-  assert.match(css, /\.startup-emblem-canvas\{display:block;width:100%;height:100%/);
-  assert.match(css, /\.startup-sun\.webgl-unavailable \.startup-emblem-fallback\{display:block/);
+  assert.match(css, /\.startup-emblem-canvas\{[^}]*display:block[^}]*width:100%;height:100%/);
+  assert.match(css, /\.startup-emblem-fallback\{[^}]*display:block[^}]*opacity:1/);
+  assert.match(css, /\.startup-sun\.webgl-ready \.startup-emblem-fallback\{visibility:hidden;opacity:0/);
   assert.match(css, /startup-sun::before\{[^}]*radial-gradient\(circle/);
   assert.doesNotMatch(html, /startup-emblem-core|startup-emblem-side/);
   assert.match(emblem, /discriminant=b\*b-dot\(localOrigin,localOrigin\)\+radius\*radius/);
@@ -27,6 +28,11 @@ test('startup splash welcomes the signed-in user and reports the actual Gateway 
   assert.match(emblem, /gl\.activeTexture\(gl\.TEXTURE1\);gl\.bindTexture\(gl\.TEXTURE_2D,logoTexture\)/);
   assert.match(emblem, /if\(plasma\.a<\.03\)discard/);
   assert.match(emblem, /gl_FragColor=vec4\(color,opacity\)/);
+  assert.match(emblem, /firstFrameConfirmed=false/);
+  assert.match(emblem, /gl\.getError\(\)===gl\.NO_ERROR/);
+  assert.match(emblem, /gl\.readPixels\(0,0,canvas\.width,canvas\.height,gl\.RGBA,gl\.UNSIGNED_BYTE,pixels\)/);
+  assert.match(emblem, /hasVisiblePixels=pixels\.some/);
+  assert.match(emblem, /webglcontextlost/);
   assert.match(emblem, /moveTo\(67,20\).*lineTo\(42,65\)/s);
   assert.match(html, /id="startup-step"/);
   assert.match(app, /startupGatewayCandidates\(endpoint,!authenticated\)/);
