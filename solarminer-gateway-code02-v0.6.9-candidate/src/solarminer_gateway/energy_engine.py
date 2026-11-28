@@ -1306,12 +1306,17 @@ def solar_horizon_snapshot_due(conn: sqlite3.Connection, as_of: datetime | None 
 
 def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str, Any] | None,
                                      solar_expected_points: list[dict[str, Any]], confidence: str,
-                                     as_of: datetime | None = None) -> dict[str, Any] | None:
+                                     as_of: datetime | None = None,
+                                     config: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Persist one forecast at local sunset; retain it until the next sunset snapshot."""
     _ensure_solar_horizon_forecasts(conn)
     stored = _stored_solar_horizon_forecast(conn)
+    config = config if isinstance(config, dict) else {}
+    if config.get("site_latitude") is None or config.get("site_longitude") is None:
+        return stored or {"state": "UNAVAILABLE", "reason": "LOCATION_NOT_CONFIGURED"}
     if not weather or weather.get("state") != "available":
-        return stored
+        reason = "PV_CAPACITY_NOT_CONFIGURED" if weather and weather.get("state") == "needs_pv_capacity" else "WEATHER_UNAVAILABLE"
+        return stored or {"state": "UNAVAILABLE", "reason": reason}
     now = as_of or datetime.now(timezone.utc)
     now = now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
     site_tz = _site_timezone(weather)
@@ -1325,8 +1330,11 @@ def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str
         except (TypeError, json.JSONDecodeError):
             return stored
     sunset = _sunset_for_local_date(weather, local_date, site_tz)
-    if sunset is None or local_now < sunset:
-        return stored
+    if sunset is None:
+        return stored or {"state": "WAITING", "reason": "SUNSET_UNAVAILABLE", "local_date": local_date}
+    if local_now < sunset:
+        return stored or {"state": "WAITING", "reason": "WAITING_FOR_SUNSET", "local_date": local_date,
+                          "sunset_at": sunset.isoformat(timespec="minutes")}
 
     points: list[tuple[datetime, float]] = []
     for item in solar_expected_points:
@@ -1352,7 +1360,10 @@ def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str
         estimates[hours] = energy
     # Do not freeze an incomplete weather horizon; retry on the next background cycle.
     if coverage[24] < 0.95 or coverage[48] < 0.95:
-        return stored
+        return stored or {"state": "WAITING", "reason": "FORECAST_COVERAGE_INSUFFICIENT",
+                          "local_date": local_date, "sunset_at": sunset.isoformat(timespec="minutes"),
+                          "coverage_24h_percent": round(coverage[24] * 100),
+                          "coverage_48h_percent": round(coverage[48] * 100)}
     calculated_at = now.isoformat(timespec="seconds")
     snapshot = {"state": "ESTIMATED", "local_date": local_date, "sunset_at": sunset.isoformat(timespec="minutes"),
                 "calculated_at": calculated_at, "next_24h_kwh": round(estimates[24], 2),
@@ -3015,7 +3026,8 @@ def build_summary(conn: sqlite3.Connection, history_hours: int = 24,
     except (TypeError, json.JSONDecodeError):
         dispatch_execution = None
     solar_horizon_forecast = _solar_horizon_forecast_snapshot(
-        conn, weather, solar_expected_points, solar_day_forecast.get("confidence", "LOW_INDICATIVE"))
+        conn, weather, solar_expected_points, solar_day_forecast.get("confidence", "LOW_INDICATIVE"),
+        config=config)
     return {"engine_state": "OWNER_GATED_DISPATCH" if config.get("automation", {}).get("enabled") else "READ_ONLY_ANALYTICS",
             "updated_at": latest_at or None,
             "trust": "LIVE_UNVERIFIED" if inverter or battery else "UNKNOWN",

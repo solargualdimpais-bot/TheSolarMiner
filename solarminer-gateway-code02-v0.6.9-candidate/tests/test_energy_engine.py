@@ -211,15 +211,16 @@ def test_solar_horizon_forecast_is_captured_at_sunset_and_persists_until_next_su
     sunset = datetime.fromisoformat("2026-05-01T20:00:00+00:00")
     weather = {"state": "available",
                "solar_days": {"2026-05-01": {"sunset": "2026-05-01T20:00"}}}
+    config = {"site_latitude": 38.7, "site_longitude": -9.1, "pv_capacity_kw": 9.0}
     points = [{"observed_at": (sunset.astimezone(timezone.utc) + timedelta(hours=hour)).isoformat(), "value": 1.0}
               for hour in range(72)]
 
     before_sunset = energy_engine._solar_horizon_forecast_snapshot(
-        conn, weather, points, "LOW_INDICATIVE", as_of=sunset - timedelta(minutes=1))
-    assert before_sunset is None
+        conn, weather, points, "LOW_INDICATIVE", as_of=sunset - timedelta(minutes=1), config=config)
+    assert before_sunset["reason"] == "WAITING_FOR_SUNSET"
 
     captured = energy_engine._solar_horizon_forecast_snapshot(
-        conn, weather, points, "MEDIUM_INDICATIVE", as_of=sunset + timedelta(minutes=5))
+        conn, weather, points, "MEDIUM_INDICATIVE", as_of=sunset + timedelta(minutes=5), config=config)
     assert captured["state"] == "ESTIMATED"
     assert captured["next_24h_kwh"] == 24.0
     assert captured["next_48h_kwh"] == 48.0
@@ -227,14 +228,14 @@ def test_solar_horizon_forecast_is_captured_at_sunset_and_persists_until_next_su
 
     later_same_day = energy_engine._solar_horizon_forecast_snapshot(
         conn, weather, [{"observed_at": points[0]["observed_at"], "value": 0}], "LOW_INDICATIVE",
-        as_of=sunset + timedelta(hours=3))
+        as_of=sunset + timedelta(hours=3), config=config)
     assert later_same_day == captured
     assert conn.execute(f"SELECT COUNT(*) FROM {energy_engine.SOLAR_HORIZON_FORECAST_TABLE}").fetchone()[0] == 1
 
     next_sunset = sunset + timedelta(days=1)
     next_weather = {**weather, "solar_days": {"2026-05-02": {"sunset": "2026-05-02T20:00"}}}
     refreshed = energy_engine._solar_horizon_forecast_snapshot(
-        conn, next_weather, points, "LOW_INDICATIVE", as_of=next_sunset + timedelta(minutes=5))
+        conn, next_weather, points, "LOW_INDICATIVE", as_of=next_sunset + timedelta(minutes=5), config=config)
     assert refreshed["local_date"] == "2026-05-02"
     assert refreshed["next_24h_kwh"] == 24.0
     assert conn.execute(f"SELECT COUNT(*) FROM {energy_engine.SOLAR_HORIZON_FORECAST_TABLE}").fetchone()[0] == 2
@@ -250,10 +251,23 @@ def test_solar_horizon_forecast_does_not_freeze_incomplete_weather_horizon(monke
     points = [{"observed_at": (sunset.astimezone(timezone.utc) + timedelta(hours=hour)).isoformat(), "value": 1.0}
               for hour in range(30)]
     result = energy_engine._solar_horizon_forecast_snapshot(
-        conn, weather, points, "LOW_INDICATIVE", as_of=sunset + timedelta(minutes=5))
-    assert result is None
+        conn, weather, points, "LOW_INDICATIVE", as_of=sunset + timedelta(minutes=5),
+        config={"site_latitude": 38.7, "site_longitude": -9.1, "pv_capacity_kw": 9.0})
+    assert result["reason"] == "FORECAST_COVERAGE_INSUFFICIENT"
+    assert result["coverage_48h_percent"] < 95
     assert energy_engine.solar_horizon_snapshot_due(conn, as_of=sunset + timedelta(minutes=5)) is True
     assert conn.execute(f"SELECT COUNT(*) FROM {energy_engine.SOLAR_HORIZON_FORECAST_TABLE}").fetchone()[0] == 0
+
+
+def test_solar_horizon_forecast_exposes_missing_location_capacity_and_weather_reasons():
+    conn = database()
+    assert energy_engine._solar_horizon_forecast_snapshot(
+        conn, None, [], "LOW_INDICATIVE", config={})["reason"] == "LOCATION_NOT_CONFIGURED"
+    config = {"site_latitude": 38.7, "site_longitude": -9.1}
+    assert energy_engine._solar_horizon_forecast_snapshot(
+        conn, {"state": "needs_pv_capacity"}, [], "LOW_INDICATIVE", config=config)["reason"] == "PV_CAPACITY_NOT_CONFIGURED"
+    assert energy_engine._solar_horizon_forecast_snapshot(
+        conn, {"state": "unavailable"}, [], "LOW_INDICATIVE", config=config)["reason"] == "WEATHER_UNAVAILABLE"
 
 
 def test_solar_configuration_change_invalidates_cached_day_estimate():
