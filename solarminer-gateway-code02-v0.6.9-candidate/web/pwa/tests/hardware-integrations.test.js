@@ -35,7 +35,15 @@ test("Owner hardware setup includes the Tesla Fleet configuration beside Deye, A
   assert.match(app, /SSDP\/UPnP/);
   assert.match(app, /mDNS\/DNS-SD/);
   assert.doesNotMatch(`${html}\n${app}\n${auth}`, /huawei|Pesquisar modem|integrations\/huawei/i);
-  for (const tab of ["deye", "antminer", "tuya", "tesla"]) assert.match(html, new RegExp(`data-owner-device="${tab}"`));
+  for (const tab of ["deye", "antminer", "tuya", "tesla"]) {
+    assert.match(html, new RegExp(`<button type="button"[^>]*data-owner-device="${tab}"`));
+    assert.match(html, new RegExp(`data-device-panel="${tab}"`));
+  }
+  assert.match(app, /document\.addEventListener\("click", event => \{\s*const tab = event\.target\?\.closest\?\.\("#gateway-hardware-management \[data-owner-device\]"\)/);
+  assert.match(app, /selectOwnerDevice\(tab\.dataset\.ownerDevice\)/);
+  assert.match(app, /panel\.hidden = panel\.dataset\.devicePanel !== name/);
+  assert.match(app, /\}, true\);\s*let teslaOAuthPopup/);
+  assert.match(app, /selectOwnerDevice\(tab\.dataset\.ownerDevice\)/);
   const workspace = read("../workspace-ui.js");
   for (const id of ["ev-tesla-refresh-token", "ev-tesla-vehicle-id", "ev-tesla-local-mac", "ev-tesla-save", "ev-tesla-presence", "ev-tesla-fleet-save", "ev-tesla-read"]) assert.match(workspace, new RegExp(`id="${id}"`));
   assert.match(app, /info\.user\.role !== "owner"/);

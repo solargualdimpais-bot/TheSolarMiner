@@ -3187,19 +3187,19 @@ document.querySelector("#gateway-intelligence-management")?.addEventListener("cl
   });
   if (activeIntelligenceTab === "reviews") refreshGatewayIntelligenceReviews();
 });
-document.querySelector(".owner-device-tabs")?.addEventListener("click", event => {
-  const tab = event.target.closest("[data-owner-device]");
-  if (tab) {
-    selectOwnerDevice(tab.dataset.ownerDevice);
-    if (tab.dataset.ownerDevice === "tesla") {
-      const origin = window.location.origin;
-      const callback = teslaGatewayCallbackUrl();
-      const developerUrl = $("#ev-tesla-help-developer-url"); if (developerUrl) developerUrl.value = "https://developer.tesla.com/";
-      for (const id of ["ev-tesla-origin", "ev-tesla-help-origin"]) { const field = $("#" + id); if (field) field.value = origin; }
-      for (const id of ["ev-tesla-callback", "ev-tesla-help-callback"]) { const field = $("#" + id); if (field) field.value = callback; }
-    }
+document.addEventListener("click", event => {
+  const tab = event.target?.closest?.("#gateway-hardware-management [data-owner-device]");
+  if (!tab) return;
+  event.preventDefault();
+  selectOwnerDevice(tab.dataset.ownerDevice);
+  if (tab.dataset.ownerDevice === "tesla") {
+    const origin = window.location.origin;
+    const callback = teslaGatewayCallbackUrl();
+    const developerUrl = $("#ev-tesla-help-developer-url"); if (developerUrl) developerUrl.value = "https://developer.tesla.com/";
+    for (const id of ["ev-tesla-origin", "ev-tesla-help-origin"]) { const field = $("#" + id); if (field) field.value = origin; }
+    for (const id of ["ev-tesla-callback", "ev-tesla-help-callback"]) { const field = $("#" + id); if (field) field.value = callback; }
   }
-});
+}, true);
 let teslaOAuthPopup = null;
 let teslaOAuthState = "";
 let teslaOAuthOrigin = "";
