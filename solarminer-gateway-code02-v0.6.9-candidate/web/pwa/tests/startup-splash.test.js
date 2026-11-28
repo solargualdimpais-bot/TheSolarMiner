@@ -9,7 +9,9 @@ const css = fs.readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
 test('startup splash welcomes the signed-in user and reports the actual Gateway probe outcome', () => {
   assert.match(html, /id="startup-splash"[^>]*aria-live="polite"/);
   assert.match(html, /id="startup-welcome"/);
-  assert.match(html, /assets\/icon\.svg/);
+  assert.match(html, /class="startup-emblem-sun"/);
+  assert.match(html, /class="startup-emblem-logo"/);
+  assert.match(html, /M27 64a23 23 0 0 1 46 0Z/);
   assert.match(html, /id="startup-step"/);
   assert.match(app, /startupGatewayCandidates\(endpoint,!sessionInfo\(\)\.authenticated\)/);
   assert.match(app, /browser_network_error/);
@@ -18,6 +20,8 @@ test('startup splash welcomes the signed-in user and reports the actual Gateway 
   assert.match(app, /Bem-vindo, \$\{username\}/);
   assert.match(app, /A testar comunicação com o Gateway/);
   assert.match(app, /await gatewayManager\.check\(candidate\)/);
+  assert.match(app, /STARTUP_SPLASH_MIN_VISIBLE_MS=3000/);
+  assert.match(app, /STARTUP_SPLASH_MIN_VISIBLE_MS-\(performance\.now\(\)-startupSplashStartedAt\)/);
   assert.match(app, /Gateway encontrado/);
   assert.match(app, /Gateway indisponível neste momento/);
   assert.match(app, /void runStartupSequence\(\)/);
@@ -27,6 +31,7 @@ test('startup splash leaves with a sunset-style fade and respects reduced motion
   assert.match(app, /splash\.classList\.add\("is-leaving"\)/);
   assert.match(app, /splash\.hidden=true/);
   assert.match(css, /\.startup-splash\.is-leaving\{opacity:0/);
-  assert.match(css, /\.startup-sun-rays[\s\S]*animation:startup-rays-turn/);
+  assert.match(css, /startup-emblem-flip 3s ease-in-out infinite/);
+  assert.match(css, /rotateY\(180deg\)/);
   assert.match(css, /prefers-reduced-motion:reduce\)\{\.startup-splash/);
 });

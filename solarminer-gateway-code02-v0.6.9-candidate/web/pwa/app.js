@@ -259,11 +259,18 @@ $('#context-editor-form').addEventListener('submit',async e=>{
 });
 
 
+const STARTUP_SPLASH_MIN_VISIBLE_MS=3000;
+let startupSplashStartedAt=0;
 function setStartupSplash(step,detail){const node=$("#startup-step"),hint=$("#startup-detail");if(node)node.textContent=step;if(hint)hint.textContent=detail||"";}
 function finishStartupSplash(step,detail){
   const splash=$("#startup-splash");if(!splash||splash.dataset.finished==="true")return;
-  splash.dataset.finished="true";setStartupSplash(step,detail);
-  window.setTimeout(()=>{splash.classList.add("is-leaving");window.setTimeout(()=>{splash.hidden=true;},950);},450);
+  if(splash.dataset.finishPending==="true")return;
+  splash.dataset.finishPending="true";
+  const remaining=Math.max(0,STARTUP_SPLASH_MIN_VISIBLE_MS-(performance.now()-startupSplashStartedAt));
+  window.setTimeout(()=>{
+    splash.dataset.finished="true";delete splash.dataset.finishPending;setStartupSplash(step,detail);
+    window.setTimeout(()=>{splash.classList.add("is-leaving");window.setTimeout(()=>{splash.hidden=true;},950);},450);
+  },remaining);
 }
 function startupGatewayCandidates(primary, allowFallbacks){
   const candidates=[];
@@ -280,6 +287,7 @@ function startupGatewayCandidates(primary, allowFallbacks){
 }
 async function runStartupSequence(){
   const splash=$("#startup-splash");if(!splash)return;
+  startupSplashStartedAt=performance.now();
   const user=sessionInfo().user,username=String(user?.username||"").trim(),welcome=$("#startup-welcome");
   if(welcome)welcome.textContent=username?`Bem-vindo, ${username}`:"Bem-vindo ao Solar Miner";
   setStartupSplash("A inicializar a PWA…","A preparar a aplicação");
