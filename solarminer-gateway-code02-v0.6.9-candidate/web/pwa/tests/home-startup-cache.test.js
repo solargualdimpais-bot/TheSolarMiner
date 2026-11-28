@@ -34,6 +34,6 @@ test("cached Home favorites are display-only and controls stay tied to live Gate
 
 test("the service worker versions and precaches the new Home cache module", () => {
   const sw = read("service-worker.js");
-  assert.match(sw, /the-solar-miner-static-v0\.5\.201-owner-device-tab-click/);
+  assert.match(sw, /the-solar-miner-static-v0\.5\.205-startup-splash/);
   assert.match(sw, /\.\/home-startup-cache\.js/);
 });

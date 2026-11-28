@@ -11,6 +11,7 @@ import { bootstrapGatewayOwner, readGatewayBootstrapStatus, loginGateway, loginG
 
 let automationEditingId = "";
 let energyEngineActiveTab="summary";
+let energyAreaActiveTab="energia";
 let surplusActiveTab="status";
 let antminerActiveSubmenu="state";
 let antminerActiveEquipmentId="";
@@ -258,6 +259,56 @@ $('#context-editor-form').addEventListener('submit',async e=>{
 });
 
 
+function setStartupSplash(step,detail){const node=$("#startup-step"),hint=$("#startup-detail");if(node)node.textContent=step;if(hint)hint.textContent=detail||"";}
+function finishStartupSplash(step,detail){
+  const splash=$("#startup-splash");if(!splash||splash.dataset.finished==="true")return;
+  splash.dataset.finished="true";setStartupSplash(step,detail);
+  window.setTimeout(()=>{splash.classList.add("is-leaving");window.setTimeout(()=>{splash.hidden=true;},950);},450);
+}
+function startupGatewayCandidates(primary, allowFallbacks){
+  const candidates=[];
+  const add=value=>{try{const origin=validateGatewayUrl(value).origin;if(!candidates.includes(origin))candidates.push(origin);}catch{}};
+  if(primary)add(primary);
+  if(!allowFallbacks)return candidates;
+  try{
+    const lan=localStorage.getItem("solarminer-gateway-lan-endpoint-v1");
+    const tailscale=localStorage.getItem("solarminer-gateway-tailscale-endpoint-v1");
+    if(lan)add(lan);
+    if(tailscale&&new URL(tailscale).hostname.toLowerCase().endsWith(".ts.net"))add(tailscale);
+  }catch{}
+  return candidates;
+}
+async function runStartupSequence(){
+  const splash=$("#startup-splash");if(!splash)return;
+  const user=sessionInfo().user,username=String(user?.username||"").trim(),welcome=$("#startup-welcome");
+  if(welcome)welcome.textContent=username?`Bem-vindo, ${username}`:"Bem-vindo ao Solar Miner";
+  setStartupSplash("A inicializar a PWA…","A preparar a aplicação");
+  await new Promise(resolve=>window.setTimeout(resolve,320));
+  let endpoint=gatewayHostedOrigin;
+  try{endpoint=endpoint||localStorage.getItem("solarminer-gateway-endpoint-v1");}catch{}
+  if(location.hash.startsWith("#invite=")){finishStartupSplash("A preparar o primeiro acesso…","O convite será validado quando iniciares o registo");return;}
+  const candidates=startupGatewayCandidates(endpoint,!sessionInfo().authenticated);
+  if(candidates.length){
+    let connection=null,connectedEndpoint="";
+    for(const [index,candidate] of candidates.entries()){
+      setStartupSplash("A testar comunicação com o Gateway…",index?"O endereço principal não respondeu; a verificar um endereço guardado":"A verificar o endpoint configurado");
+      try{
+        connection=await gatewayManager.check(candidate);
+        if(!connection.reachable&&["timeout","browser_network_error"].includes(connection.errorCode)){
+          await new Promise(resolve=>window.setTimeout(resolve,500));
+          connection=await gatewayManager.check(candidate);
+        }
+      }catch{connection=null;}
+      if(connection?.reachable){connectedEndpoint=candidate;break;}
+    }
+    if(connectedEndpoint){
+      const isFallback=endpoint&&connectedEndpoint!==validateGatewayUrl(endpoint).origin;
+      finishStartupSplash("Gateway encontrado",isFallback?"Um endereço alternativo guardado respondeu; confirma a ligação ao abrir o Gateway":"A preparar os dados da tua instalação");
+    }else finishStartupSplash("Gateway indisponível neste momento","A verificação tentou os endereços guardados; podes voltar a tentar pela ligação ao Gateway");
+  }else finishStartupSplash("A aguardar ligação ao Gateway","Configura ou associa um Gateway para consultar os dados reais");
+  if(sessionInfo().authenticated){void hydrateHomeDisplayCache();void refreshGatewayReadings();}
+}
+
 const gatewayManager = new GatewayConnectionManager({ onState: updateGatewayStatus });
 function updateGatewayStatus(connection) {
   const label = $("#gateway-status-label"), detail = $("#gateway-status-detail"), dot = $(".gateway-status-dot");
@@ -266,6 +317,9 @@ function updateGatewayStatus(connection) {
   if (connection.simulated) detail.textContent = "Os dados e dispositivos apresentados continuam simulados; não existe ligação ao Gateway.";
   else if (connection.reachable && connection.identityValidated) detail.textContent = "Identidade Ed25519 do Gateway validada nesta sessão. O método LAN/REMOTO e a presença física continuam desconhecidos.";
   else if (connection.reachable && !connection.identityValidated) detail.textContent = `${connection.gatewayProduct || "Gateway"} respondeu${connection.reportedVersion ? ` · versão ${connection.reportedVersion}` : ""}. Identidade não validada; LAN/REMOTO não confirmado.`;
+  else if (connection.errorCode === "timeout") detail.textContent = `A verificação de ${connection.failureRoute || "rede"} expirou; o Gateway pode estar lento ou inacessível neste endereço.`;
+  else if (connection.errorCode === "browser_network_error") detail.textContent = "Falha de transporte do browser (rede, DNS, TLS ou CORS); o browser não revela qual destes pontos falhou.";
+  else if (connection.errorCode === "http_error") detail.textContent = `O Gateway respondeu com erro HTTP em ${connection.failureRoute || "uma rota"}; consulta a consola do Gateway para o detalhe.`;
   else if (connection.state === CONNECTION_STATES.UNASSOCIATED) detail.textContent = "Ainda não existe um Gateway associado. Usa um QR autorizado ou consulta a configuração.";
   else detail.textContent = "Não foi possível confirmar uma ligação segura. Verifica o endpoint e tenta novamente.";
   if (dot) dot.style.background = connection.simulated ? "#b9a477" : connection.reachable ? "#d6ad64" : "#b96c62";
@@ -727,7 +781,7 @@ function renderLiveEnergyEngine() {
   const curtailment=current.curtailment_assessment||{};
   const curtailmentLabel=curtailment.state==="POSSIBLE_CURTAILMENT"?"Possível limitação FV":curtailment.state==="NO_CURRENT_EVIDENCE"?"Sem indício atual de limitação":"A avaliar limitação FV";
   const solarEngineCards=`<section class="panel feature-panel"><div class="panel-header"><div><p class="eyebrow">PREVISÃO SOLAR · ENGINE</p><h2>Até ao fim do dia</h2></div><span class="source-tag">${esc(solarForecastConfidence)}</span></div><div class="energy-outlook-grid engine-solar-outlook"><article class="ws-kpi solar-day-forecast-card"><small>Solar restante</small><strong>${solarExpectedRemaining!=null?number(Number(solarExpectedRemaining),2):"—"} <em>kWh</em></strong><span>${solarDay.state==="ESTIMATED"?`Total previsto hoje: ${number(Number(solarDay.estimated_total_kwh),2)} kWh`:esc(solarDay.reason||"A aguardar dados")}</span></article><article class="ws-kpi solar-day-forecast-card"><small>Potencial restante</small><strong>${solarPotentialRemaining!=null?number(Number(solarPotentialRemaining),2):"—"} <em>kWh</em></strong><span>Referência ajustada ao histórico</span></article><article class="ws-kpi solar-day-forecast-card"><small>Saldo após consumo</small><strong>${netEnergyBalance!=null?number(Number(netEnergyBalance),2):"—"} <em>kWh</em></strong><span>${netEnergyBalance!=null?`${netEnergyBalance>=0?"Disponível estimado":"Défice previsto"} · consumo ${number(Number(expectedLoadRemaining),2)} kWh`:"A aguardar leituras de consumo"}</span></article></div><p class="field-note">${esc(curtailmentLabel)} · ${esc(curtailment.reason||"Atualizado com produção e consumo recentes.")} · confiança do consumo ${esc(solarDay.load_forecast_confidence||"baixa")}.</p></section>`;
-  return `<div class="page-heading"><div><p class="eyebrow">ENERGY / ENGINE</p><h1>Medições e previsões</h1><p>Produção, bateria, leituras e histórico do sistema energético.</p></div><button class="button secondary" id="engine-refresh">Atualizar ↻</button></div><nav class="ws-horizontal-tabs energy-engine-tabs" role="tablist" aria-label="Secções do Engine energético"><button type="button" role="tab" data-engine-tab="summary" aria-controls="engine-panel-summary" aria-selected="${energyEngineActiveTab==="summary"}" class="${energyEngineActiveTab==="summary"?"selected":""}">Resumo</button><button type="button" role="tab" data-engine-tab="readings" aria-controls="engine-panel-readings" aria-selected="${energyEngineActiveTab==="readings"}" class="${energyEngineActiveTab==="readings"?"selected":""}">Leituras</button><button type="button" role="tab" data-engine-tab="history" aria-controls="engine-panel-history" aria-selected="${energyEngineActiveTab==="history"}" class="${energyEngineActiveTab==="history"?"selected":""}">${ownerConfig?"Histórico":"Histórico"}</button></nav><div id="engine-panel-summary" role="tabpanel" data-engine-tab-panel="summary">
+  return `${renderEnergyAreaTabs("engine")}<div class="page-heading"><div><p class="eyebrow">ENERGY / ENGINE</p><h1>Medições e previsões</h1><p>Produção, bateria, leituras e histórico do sistema energético.</p></div><button class="button secondary" id="engine-refresh">Atualizar ↻</button></div><nav class="ws-horizontal-tabs energy-engine-tabs" role="tablist" aria-label="Secções do Engine energético"><button type="button" role="tab" data-engine-tab="summary" aria-controls="engine-panel-summary" aria-selected="${energyEngineActiveTab==="summary"}" class="${energyEngineActiveTab==="summary"?"selected":""}">Resumo</button><button type="button" role="tab" data-engine-tab="readings" aria-controls="engine-panel-readings" aria-selected="${energyEngineActiveTab==="readings"}" class="${energyEngineActiveTab==="readings"?"selected":""}">Leituras</button><button type="button" role="tab" data-engine-tab="history" aria-controls="engine-panel-history" aria-selected="${energyEngineActiveTab==="history"}" class="${energyEngineActiveTab==="history"?"selected":""}">${ownerConfig?"Histórico":"Histórico"}</button></nav><div id="engine-panel-summary" role="tabpanel" data-engine-tab-panel="summary">
   ${solarSiteConfig}
   ${solarEngineCards}
   <div class="ws-kpi-grid"><article class="ws-kpi"><small>SOC da bateria · leitura Deye</small><strong>${number(displayedSoc,1)} <em>%</em></strong><span>${reportedSocOnly?`Lido diretamente do Deye · ${esc(current.battery_inverter_reported_soc_trust||data.trust||"origem não verificada")} · ${esc(current.battery_inverter_reported_soc_observed_at?timeLabel(current.battery_inverter_reported_soc_observed_at):time)}`:esc(socEstimateReason)}${current.battery_at_configured_maximum?" · LIMITE MÁXIMO ATINGIDO":""}</span></article><article class="ws-kpi"><small>Energia acima do SOC mínimo</small><strong>${number(current.battery_energy_available_kwh_above_minimum,2)} <em>kWh</em></strong><span>${current.battery_capacity_kwh == null ? "Configura capacidade total para calcular" : `Espaço até máximo: ${number(current.battery_charge_headroom_kwh_to_maximum,2)} kWh · reserva ${number(current.minimum_soc_percent,0)}–${number(current.maximum_soc_percent,0)}%`}</span></article><article class="ws-kpi battery-autonomy-card"><small>Autonomia até ao corte · sem solar</small><strong>${number(autonomy.hours,1)} <em>h</em></strong><span>${autonomy.state==="ESTIMATED"?`Corte provável ${autonomy.estimated_cutoff_at?esc(timeLabel(autonomy.estimated_cutoff_at)):"—"} · confiança ${esc(autonomy.confidence||"BAIXA")} · perfil ${esc(autonomy.history_days_used??0)} dias + consumo atual`:`A aguardar energia disponível e leituras de consumo`}</span></article><article class="ws-kpi"><small>Produção FV atual</small><strong>${number(current.pv_power_w == null ? null : current.pv_power_w/1000,2)} <em>kW</em></strong><span>PV1 + PV2 · medida</span></article><article class="ws-kpi"><small>Consumo atual</small><strong>${number(current.load_power_w == null ? null : current.load_power_w/1000,2)} <em>kW</em></strong><span>Canal de cargas Deye</span></article></div>
@@ -1585,7 +1639,63 @@ function renderHomeWeatherCard() {
   if(Number.isFinite(current?.relative_humidity_percent))details.push(`Humidade ${Math.round(current.relative_humidity_percent)}%`);
   if(Number.isFinite(current?.cloud_cover_percent))details.push(`Nuvens ${Math.round(current.cloud_cover_percent)}%`);
   if(Number.isFinite(current?.wind_speed_kmh))details.push(`Vento ${Number(current.wind_speed_kmh).toLocaleString("pt-PT",{maximumFractionDigits:0})} km/h`);
-  return `<article class="home-weather-card" aria-label="Previsão meteorológica do Gateway"><p class="eyebrow">METEOROLOGIA · GATEWAY</p><div class="home-weather-values"><strong>${esc(temperature)}</strong><span class="home-weather-condition">${weatherIcon(current?.weather_code)}<span>${esc(condition)}</span></span></div><p class="home-weather-details">${details.length?details.map(esc).join(" · "):"Sem detalhes meteorológicos disponíveis"}</p></article>`;
+  return `<button type="button" class="home-weather-card home-weather-card-button" id="open-home-weather-dialog" aria-label="Abrir previsão meteorológica detalhada"><p class="eyebrow">METEOROLOGIA · GATEWAY <span aria-hidden="true">↗</span></p><div class="home-weather-values"><strong>${esc(temperature)}</strong><span class="home-weather-condition">${weatherIcon(current?.weather_code)}<span>${esc(condition)}</span></span></div><p class="home-weather-details">${details.length?details.map(esc).join(" · "):"Sem detalhes meteorológicos disponíveis"}</p></button>`;
+}
+function weatherTime(value) {
+  const match=String(value||"").match(/T(\d{2}:\d{2})/);
+  return match?match[1]:"—";
+}
+function weatherDayKeyNow(timezone, instant=new Date()) {
+  try {
+    const parts=new Intl.DateTimeFormat("en-CA",{timeZone:timezone||"UTC",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(instant);
+    const get=type=>parts.find(part=>part.type===type)?.value||"";
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  } catch { return instant.toISOString().slice(0,10); }
+}
+function weatherDayLabel(dayKey, timezone) {
+  const match=String(dayKey||"").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if(!match)return {weekday:"—",date:"—"};
+  const instant=new Date(Date.UTC(Number(match[1]),Number(match[2])-1,Number(match[3]),12));
+  let weekday;
+  try { weekday=new Intl.DateTimeFormat("pt-PT",{timeZone:timezone||"UTC",weekday:"long"}).format(instant); }
+  catch { weekday=new Intl.DateTimeFormat("pt-PT",{timeZone:"UTC",weekday:"long"}).format(instant); }
+  return {weekday:weekday.charAt(0).toLocaleUpperCase("pt-PT")+weekday.slice(1),date:`${match[3]}/${match[2]}`};
+}
+function weatherGatewayDateTime(weather) {
+  const stamp=Date.parse(weather?.fetched_at||"");
+  if(!Number.isFinite(stamp))return "Hora indisponível";
+  try { return new Intl.DateTimeFormat("pt-PT",{timeZone:weather?.timezone||"UTC",day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}).format(new Date(stamp)); }
+  catch { return new Intl.DateTimeFormat("pt-PT",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}).format(new Date(stamp)); }
+}
+function weatherMetricIcon(kind) {
+  const paths={wind:'<path d="M4 10h20c4 0 4-6 0-6-2 0-3 1-3 2M4 16h28c5 0 5 7 0 7-2 0-3-1-3-2M4 22h12"/>',sunrise:'<circle cx="24" cy="14" r="7"/><path d="M24 2v4M8 30h32M13 30a11 11 0 0 1 22 0M24 25v-8m-4 4 4-4 4 4"/>',sunset:'<circle cx="24" cy="24" r="7"/><path d="M8 30h32M13 30a11 11 0 0 1 22 0M24 2v8m-4-4 4 4 4-4"/>'};
+  return `<svg class="weather-metric-icon weather-metric-${kind}" viewBox="0 0 48 40" aria-hidden="true">${paths[kind]||""}</svg>`;
+}
+function renderHomeWeatherDialog() {
+  const weather=state.energyEngine?.forecast?.weather||{},current=weather.current||{},config=state.energyEngine?.configuration||{};
+  const timezone=weather.timezone||"UTC",location=config.site_location_name||state.siteLocationName||"Localização não configurada";
+  const temperature=Number.isFinite(current.temperature_c)?`${Number(current.temperature_c).toLocaleString("pt-PT",{maximumFractionDigits:1})}°`:"—°";
+  const feels=Number.isFinite(current.apparent_temperature_c)?`${Number(current.apparent_temperature_c).toLocaleString("pt-PT",{maximumFractionDigits:1})} °C`:"Sensação térmica indisponível";
+  const condition=Number.isInteger(current.weather_code)?weatherConditionLabel(current.weather_code):weather.state==="location_not_configured"?"Configura a localização":"Condição indisponível";
+  const wind=Number.isFinite(current.wind_speed_kmh)?`${Number(current.wind_speed_kmh).toLocaleString("pt-PT",{maximumFractionDigits:0})} km/h`:"—";
+  const today=weatherDayKeyNow(timezone),daily=Array.isArray(weather.daily_forecast)?weather.daily_forecast:[];
+  const todayWeather=daily.find(day=>day.date===today)||{};
+  const future=daily.filter(day=>typeof day.date==="string"&&day.date>today).slice(0,3);
+  const dayCards=Array.from({length:3},(_,index)=>{
+    const day=future[index];
+    if(!day)return `<article class="weather-forecast-day weather-forecast-day-empty"><strong>Previsão</strong><span>—</span><span>Dados indisponíveis</span><span>mín. — · máx. —</span></article>`;
+    const label=weatherDayLabel(day.date,timezone),description=Number.isInteger(day.weather_code)?weatherConditionLabel(day.weather_code):"Condição indisponível";
+    const min=Number.isFinite(day.temperature_min_c)?`${Number(day.temperature_min_c).toLocaleString("pt-PT",{maximumFractionDigits:0})}°`:"—";
+    const max=Number.isFinite(day.temperature_max_c)?`${Number(day.temperature_max_c).toLocaleString("pt-PT",{maximumFractionDigits:0})}°`:"—";
+    return `<article class="weather-forecast-day"><strong>${esc(label.weekday)}</strong><time>${esc(label.date)}</time>${Number.isInteger(day.weather_code)?weatherIcon(day.weather_code):'<span class="weather-forecast-icon-empty">—</span>'}<span class="weather-forecast-description">${esc(description)}</span><span class="weather-forecast-temperatures"><small>mín.</small> ${esc(min)} <small>máx.</small> ${esc(max)}</span></article>`;
+  }).join("");
+  return `<div class="weather-detail-heading"><div class="weather-detail-location" title="${esc(location)}">${esc(location)}</div><time>${esc(weatherGatewayDateTime(weather))}</time><form method="dialog"><button class="icon-button" value="close" aria-label="Fechar previsão">×</button></form></div><div class="weather-detail-current"><div class="weather-detail-current-icon">${Number.isInteger(current.weather_code)?weatherIcon(current.weather_code):'<span class="weather-forecast-icon-empty">—</span>'}</div><div class="weather-detail-current-copy"><strong>${esc(temperature)}</strong><span>${esc(condition)}</span><small>${esc(feels)}</small></div></div><hr class="weather-detail-divider"><div class="weather-detail-metrics"><div>${weatherMetricIcon("wind")}<span>Vento</span><strong>${esc(wind)}</strong></div><div>${weatherMetricIcon("sunrise")}<span>Nascer do sol</span><strong>${esc(weatherTime(todayWeather.sunrise))}</strong></div><div>${weatherMetricIcon("sunset")}<span>Pôr do sol</span><strong>${esc(weatherTime(todayWeather.sunset))}</strong></div></div><hr class="weather-detail-divider"><section class="weather-forecast-section"><h3>Previsão · próximos 3 dias</h3><div class="weather-forecast-grid">${dayCards}</div></section>`;
+}
+function openHomeWeatherDialog() {
+  const dialog=$("#home-weather-dialog"),content=$("#home-weather-dialog-content");
+  if(!dialog||!content)return;
+  content.innerHTML=renderHomeWeatherDialog();
+  dialog.showModal();
 }
 function renderHomeProductionCard() {
   const engine=state.energyEngine||{},current=engine.current||{},raw=Number(current.pv_power_w);
@@ -1907,8 +2017,14 @@ function renderDetectedBatteryArea(items, engine, batteryFlowClass) {
   return panel+`<nav class="ws-horizontal-tabs battery-bank-tabs" role="tablist" aria-label="Bancos de baterias detetados">${tabs}</nav><section class="battery-bank-detail" role="tabpanel"><div class="panel-header"><div><p class="eyebrow">BANCO ${active}</p><h3>Estado e leituras</h3></div><span class="source-tag">${esc(liveBanks.includes(selected)?"ONLINE":"OFFLINE")}</span></div><div class="device-detail-grid telemetry-grid"><div class="detail-item"><small>SOC</small><strong>${fmt(soc)} ${soc==null?"":"%"}</strong></div><div class="detail-item"><small>Corrente</small><strong>${fmt(amps,2)} ${amps==null?"":"A"}</strong></div><div class="detail-item"><small>Estado</small><strong>${esc(bankFlow)}</strong></div><div class="detail-item"><small>Tipo de bateria</small><strong>Não comunicado pelo mapa Deye atual</strong></div><div class="detail-item"><small>Tensão</small><strong>${fmt(voltage,2)} ${voltage==null?"":"V"}</strong></div><div class="detail-item"><small>Temperatura</small><strong>${fmt(temp,1)} ${temp==null?"":"°C"}</strong></div></div><p class="field-note">A capacidade individual e o tipo ficam por indicar enquanto não forem fornecidos numa leitura validada.</p></section></section>`;
 }
 
+const ENERGY_AREA_TABS=[["energia","Energia"],["exploracao-diaria","Exploração diária"],["engine","Medições e previsões"],["gestao-excedentes","Gestão de excedentes"],["inversores","Inversores"],["baterias","Baterias"],["paineis-solares","Painéis solares"],["mineradoras","Mineradoras"],["ev","Carregador EV"],["aqs","AQS"],["soalho-radiante","Soalho radiante"]];
+function renderEnergyAreaTabs(active) {
+  return `<nav class="ws-horizontal-tabs energy-tabs" role="tablist" aria-label="Áreas de Energy">${ENERGY_AREA_TABS.map(([id,label])=>`<button type="button" role="tab" aria-selected="${active===id}" class="${active===id?"selected":""}" data-energy-area-tab="${id}">${label}</button>`).join("")}</nav>`;
+}
+
 function renderGatewayArea(page) {
-  const labels={energia:"Energia",inversores:"Inversores",baterias:"Baterias","paineis-solares":"Painéis solares",mineradoras:"Mineradoras",ev:"Carregador EV",aqs:"AQS","soalho-radiante":"Soalho radiante"};
+  if(page==="energia"&&energyAreaActiveTab!=="energia"){const tab=energyAreaActiveTab;if(tab==="engine")return renderLiveEnergyEngine();if(tab==="gestao-excedentes")return renderSurplusManager();return renderGatewayArea(tab);}
+  const labels={energia:"Energia","exploracao-diaria":"Exploração diária",inversores:"Inversores",baterias:"Baterias","paineis-solares":"Painéis solares",mineradoras:"Mineradoras",ev:"Carregador EV",aqs:"AQS","soalho-radiante":"Soalho radiante"};
   const categories=page==="paineis-solares"?["inversores"]:[page], items=state.equipment.filter(item=>categories.includes(item.category));
   const engine=state.energyEngine||{}, readings=engine.latest_readings||{}, config=engine.configuration||{}, isOwner=sessionInfo().authenticated&&sessionInfo().user?.role==="owner";
   const battery=engine.current||{};
@@ -1947,8 +2063,9 @@ function renderGatewayArea(page) {
   const solarDay=engine.forecast?.solar_day||{};
   const solarDayCard=page==="energia"?`<article class="ws-kpi solar-day-forecast-card"><small>Produção solar prevista até ao fim do dia</small><strong>${solarDay.state==="ESTIMATED"&&Number.isFinite(Number(solarDay.estimated_total_kwh))?esc(new Intl.NumberFormat("pt-PT",{maximumFractionDigits:1}).format(Number(solarDay.estimated_total_kwh))):"—"} <em>kWh</em></strong><span>${solarDay.state==="ESTIMATED"?`${esc(new Intl.NumberFormat("pt-PT",{maximumFractionDigits:1}).format(Number(solarDay.actual_today_kwh)||0))} kWh produzidos · ${esc(new Intl.NumberFormat("pt-PT",{maximumFractionDigits:1}).format(Number(solarDay.remaining_estimate_kwh)||0))} kWh previstos · recalcula em até 10 min`:`Previsão indisponível: ${esc(solarDay.reason||"a aguardar dados do Gateway")}${solarDay.reason?.includes("potência nominal FV")?" Abre Owner → Produção → Previsão solar adaptativa e indica a potência total dos painéis em kWp.":""}`}</span></article>`:"";
   const energyOutlookCard="";
-  const energyForecastHistory=page==="energia"?`<section class="panel chart-panel energy-forecast-history"><div class="panel-header"><div><p class="eyebrow">HISTÓRICO + PREVISÃO</p><h2>Produção, consumo e potencial</h2><p>Leituras recentes e projeção do Engine a cada 15 min · meteorologia horária.</p></div><span class="source-tag">${esc(state.dataStatus)}</span></div>${chart()}</section><section class="panel energy-daily-explorer"><div class="panel-header"><div><p class="eyebrow">HISTÓRICO GUARDADO</p><h2>Exploração diária</h2></div></div><p class="field-note">Percorre os dias disponíveis e compara produção medida, previsão e potencial ajustado.</p><button type="button" class="button secondary" id="engine-chart-open">Explorar dias guardados ↗</button>${renderEngineHistoryDialog()}</section>`:"";
-  return `${page!=="energia"?`<div class="ws-horizontal-tabs energy-tabs" role="tablist" aria-label="Áreas energéticas">${[["inversores","Inversores"],["baterias","Baterias"],["paineis-solares","Painéis"],["ev","Carregador EV"],["aqs","AQS"],["mineradoras","Mineradoras"],["soalho-radiante","Soalho radiante"],["gestao-excedentes","Gestão de excedentes"]].map(([id,label])=>`<button role="tab" aria-selected="${page===id}" class="${page===id?"selected":""}" data-page="${id}">${label}</button>`).join("")}</div>`:""}<div class="page-heading"><div><p class="eyebrow">GATEWAY · DADOS REAIS</p><h1>${esc(labels[page]||page)}</h1><p>${esc(description)}</p></div>${page==="energia"?"":`<button class="button secondary" id="gateway-area-refresh">Atualizar ↻</button>`}</div><div class="ws-kpi-grid">${metrics.map(metricCard).join("")}</div>${energyOutlookCard}${energyForecastHistory}${page==="energia"?`<section class="panel"><div class="panel-header"><div><p class="eyebrow">INSTALAÇÃO</p><h2>Explorar áreas</h2></div></div><div class="ws-area-grid">${[["engine","Medições e previsões"],["gestao-excedentes","Gestão de excedentes"],["inversores","Inversores"],["baterias","Baterias"],["paineis-solares","Painéis solares"],["mineradoras","Mineradoras"],["ev","Carregador EV"],["aqs","AQS"],["soalho-radiante","Soalho radiante"]].map(([id,label])=>`<button class="ws-area-card" data-page="${id}"><span class="ws-area-icon">◉</span><span><strong>${label}</strong><small>${id==="engine"?"Leituras, previsões e histórico":id==="gestao-excedentes"?"Prioridades, previsão e controlos automáticos":"Ver estado e leituras do Gateway"}</small></span><span class="ws-arrow">↗</span></button>`).join("")}</div></section>`:""}${batteryConfig}${page!=="energia"?(equipmentCards||`<div class="empty-state">O Gateway ainda não forneceu equipamentos ou leituras para esta área. Confirma a configuração correspondente na página Owner e volta a atualizar.</div>`):""}`;
+  const energyForecastHistory=page==="energia"?`<section class="panel chart-panel energy-forecast-history"><div class="panel-header"><div><p class="eyebrow">HISTÓRICO + PREVISÃO</p><h2>Produção, consumo e potencial</h2><p>Leituras recentes e projeção do Engine a cada 15 min · meteorologia horária.</p></div><span class="source-tag">${esc(state.dataStatus)}</span></div>${chart()}</section>`:"";
+  const dailyExplorer=page==="exploracao-diaria"?`<section class="panel energy-daily-explorer"><div class="panel-header"><div><p class="eyebrow">HISTÓRICO GUARDADO</p><h2>Exploração diária</h2></div></div><p class="field-note">Percorre os dias disponíveis e compara produção medida, previsão e potencial ajustado.</p><button type="button" class="button secondary" id="engine-chart-open">Explorar dias guardados ↗</button>${renderEngineHistoryDialog()}</section>`:"";
+  return `${renderEnergyAreaTabs(page)}<div class="page-heading"><div><p class="eyebrow">GATEWAY · DADOS REAIS</p><h1>${esc(labels[page]||page)}</h1><p>${esc(description)}</p></div>${["energia","exploracao-diaria"].includes(page)?"":`<button class="button secondary" id="gateway-area-refresh">Atualizar ↻</button>`}</div><div class="ws-kpi-grid">${metrics.map(metricCard).join("")}</div>${energyOutlookCard}${energyForecastHistory}${dailyExplorer}${batteryConfig}${page!=="energia"&&page!=="exploracao-diaria"?(equipmentCards||`<div class="empty-state">O Gateway ainda não forneceu equipamentos ou leituras para esta área. Confirma a configuração correspondente na página Owner e volta a atualizar.</div>`):""}`;
 }
 
 function renderSurplusManager() {
@@ -1970,7 +2087,7 @@ function renderSurplusManager() {
   const linksRows=loads.length?`<div class="surplus-load-list">${loads.map(load=>{const device=devices.find(item=>item.device_id===load.tuya_device_id),codeMap=load.tuya_measurement_codes||{},mapping=Object.entries(codeMap).map(([field,code])=>`${esc({voltage:"Tensão",current:"Corrente",power:"Potência",energy:"Energia"}[field]||field)} · ${esc(code)}`).join(" · ");return `<article class="surplus-load-row"><div><strong>${esc(load.name)}</strong><small>Protocolo: ${esc(protocolLabels[load.control_type]||load.control_type||"Por indicar")}</small><small>Comando: ${device?esc(device.name):load.tuya_device_id?"Dispositivo sem nome local":"Sem dispositivo associado"}${load.tuya_switch_code?` · Canal ${esc(load.tuya_switch_code)}`:""}</small><small>Mapa de leituras: ${mapping||"Sem grandezas confirmadas"}</small></div><span class="source-tag">${load.tuya_device_id?"ASSOCIADO":"POR CONFIGURAR"}</span></article>`}).join("")}</div>`:`<div class="empty-state">As ligações e mapas aparecem quando uma carga já tiver um dispositivo associado.</div>`;
   const orderedRows=ordered.length?`<ol class="surplus-priority-list">${ordered.map(load=>`<li><span>${esc(labels[load.kind]||load.kind)}</span><strong>${esc(load.name)}</strong>${live&&isOwner?`<label class="feature-field">Prioridade<input type="number" min="1" max="100" step="1" value="${esc(String(load.priority||10))}" data-load-priority="${esc(load.id)}"></label>`:""}<small>${load.kind==="ev_charger"?"Tesla ainda sem controlo de carregamento":load.automatic&&load.enabled?"Elegível quando as condições permitem":"Registada, mas fora da gestão automática"}</small></li>`).join("")}</ol>${live&&isOwner?`<div class="ws-actions"><button type="button" class="button primary" id="surplus-save-priorities">Guardar prioridades</button><span id="surplus-priority-status" class="ws-inline-note" role="status" aria-live="polite"></span></div>`:""}`:`<div class="empty-state">Configura primeiro as cargas em Gestão de excedentes → Cargas. O motor não inventa equipamentos nem prioridades.</div>`;
   const tabs=[["status","Estado"],["loads","Cargas"],["links","Ligações e mapas"],["priority","Prioridades"],["rules","Regras"]];
-  return `<div class="page-heading"><div><p class="eyebrow">ENERGY · CONTROLO AUTOMÁTICO</p><h1>Gestão de excedentes</h1><p>O Engine mede e prevê; este motor decide quando gerir as cargas configuradas.</p></div>${live?`<button class="button secondary" id="gateway-area-refresh">Atualizar ↻</button>`:`<span class="source-tag">DEMO · SEM COMANDOS</span>`}</div>
+  return `${renderEnergyAreaTabs("gestao-excedentes")}<div class="page-heading"><div><p class="eyebrow">ENERGY · CONTROLO AUTOMÁTICO</p><h1>Gestão de excedentes</h1><p>O Engine mede e prevê; este motor decide quando gerir as cargas configuradas.</p></div>${live?`<button class="button secondary" id="gateway-area-refresh">Atualizar ↻</button>`:`<span class="source-tag">DEMO · SEM COMANDOS</span>`}</div>
   <nav class="ws-horizontal-tabs surplus-tabs" role="tablist" aria-label="Secções da gestão de excedentes">${tabs.map(([id,label])=>`<button type="button" role="tab" data-surplus-tab="${id}" aria-controls="surplus-panel-${id}" aria-selected="${surplusActiveTab===id}" class="${surplusActiveTab===id?"selected":""}">${label}</button>`).join("")}</nav>
   <section id="surplus-panel-status" role="tabpanel" data-surplus-panel="status"><section class="panel feature-panel surplus-status-card"><div class="panel-header"><div><p class="eyebrow">ESTADO DO MOTOR</p><h2>${esc(status)}</h2></div><span class="source-tag">${live&&manager.enabled&&automation.enabled?"AUTOMÁTICO":"PAUSADO"}</span></div><p>${esc(plan.reason|| (live?"Sem bloqueios reportados pelo Gateway.":"A demonstração não comunica com equipamentos."))}</p>${live?`<div class="surplus-input-summary"><div><small>Excedente previsto</small><strong>${fmt(forecastW)} W</strong></div><div><small>Excedente medido disponível</small><strong>${fmt(usableSurplus)} W</strong></div><div><small>Reserva da bateria</small><strong>${fmt(manager.battery_reserve_soc_percent??70)}%</strong></div><div><small>Tesla na rede</small><strong>${presence.state==="DETECTED"?"Detetado":presence.state==="NOT_DETECTED"?"Ausente":"Sem confirmação"}</strong></div></div>`:`<p>Os valores da simulação são locais e não enviam comandos.</p>`}</section><section class="panel feature-panel"><div class="panel-header"><div><p class="eyebrow">ÚLTIMO PLANO</p><h2>${esc(stateLabels[plan.state]||plan.state||"Sem plano")}</h2></div><span class="source-tag">${engine.dispatch_execution?.occurred_at?`Atualizado ${esc(timeLabel(engine.dispatch_execution.occurred_at))}`:"A aguardar ciclo"}</span></div>${latestActions}</section>${!live?`<section class="panel feature-panel"><h2>Simular condições</h2><div class="ws-config-grid"><label class="feature-field">Perfil<select id="surplus-demo-profile"><option value="tesla_home" ${demo.profile==="tesla_home"?"selected":""}>Tesla em casa</option><option value="tesla_away" ${demo.profile==="tesla_away"?"selected":""}>Tesla ausente</option></select></label><label class="feature-field">FV potencial (W)<input id="surplus-demo-pv" type="number" min="0" max="30000" step="100" value="${esc(String(demo.potential))}"></label><label class="feature-field">Consumo previsto da casa (W)<input id="surplus-demo-house" type="number" min="0" max="30000" step="100" value="${esc(String(demo.house))}"></label><label class="feature-field">SOC da bateria (%)<input id="surplus-demo-soc" type="number" min="0" max="100" step="1" value="${esc(String(demo.battery))}"></label></div><div class="ws-actions"><button class="button primary" id="surplus-demo-run">Simular decisão</button><span id="surplus-demo-result" class="ws-inline-note" aria-live="polite">A simulação só altera esta página.</span></div></section>`:""}</section>
   <section id="surplus-panel-loads" role="tabpanel" data-surplus-panel="loads" hidden><section class="panel feature-panel"><div class="panel-header"><div><p class="eyebrow">IDENTIFICAÇÃO E LIGAÇÕES</p><h2>Cargas configuradas</h2></div><span class="source-tag">${loads.length} CONFIGURADAS</span></div><p class="field-note">Aqui podes consultar e acrescentar cargas; as alterações são guardadas diretamente no Gateway.</p>${loadRows}${live&&isOwner?renderLoadBuilder():""}<p id="engine-equipment-config-status" class="ws-inline-note" role="status" aria-live="polite"></p></section></section><section id="surplus-panel-links" role="tabpanel" data-surplus-panel="links" hidden><section class="panel feature-panel"><div class="panel-header"><div><p class="eyebrow">PROTOCOLOS E MAPAS</p><h2>Ligações usadas pelo motor</h2></div></div><p class="field-note">Consulta que protocolo, interruptor e mapa de leituras o Gateway usa para cada carga.</p>${linksRows}</section></section>
@@ -2393,7 +2510,7 @@ function render() {
     }
   }
   const workspacePage = renderWorkspacePage(state.page);
-  const liveAreaPages=["energia","inversores","baterias","paineis-solares","mineradoras","ev","aqs","soalho-radiante"];
+  const liveAreaPages=["energia","exploracao-diaria","inversores","baterias","paineis-solares","mineradoras","ev","aqs","soalho-radiante"];
   const liveUtilityPages=["casa","devices","profile","automatismos","producao"];
   const gatewayBackedPages = ["inicio", "engine", "gestao-excedentes", ...CATEGORIES.map(c => c.id), ...liveAreaPages, ...liveUtilityPages];
   let pageHtml;
@@ -2444,8 +2561,8 @@ function render() {
 function navigate(page) {
   if (page === "mais") { populateMore(); $("#more-dialog").showModal(); return; }
   if (page === "owner" && (!sessionInfo().authenticated || sessionInfo().user.role !== "owner")) return;
-  if (!["inicio", ...CATEGORIES.map(c=>c.id), "energia", "casa", "profile", "engine", "gestao-excedentes", "devices", "inversores", "baterias", "paineis-solares", "ev", "aqs", "mineradoras", "soalho-radiante", "automatismos", "producao", "owner"].includes(page)) return;
-  const enteringEnergy=page==="energia"&&state.page!=="energia",enteringDevices=page==="devices"&&state.page!=="devices";state.page = page; render();
+  if (!["inicio", ...CATEGORIES.map(c=>c.id), "energia", "exploracao-diaria", "casa", "profile", "engine", "gestao-excedentes", "devices", "inversores", "baterias", "paineis-solares", "ev", "aqs", "mineradoras", "soalho-radiante", "automatismos", "producao", "owner"].includes(page)) return;
+  const enteringEnergy=page==="energia"&&state.page!=="energia",enteringDevices=page==="devices"&&state.page!=="devices";if(enteringEnergy)energyAreaActiveTab="energia";state.page = page; render();
   if(page==="automatismos"&&sessionInfo().authenticated)void loadGatewayUserAutomations({quiet:true});
   if(enteringEnergy&&sessionInfo().authenticated)refreshGatewayReadings();
   if(enteringDevices&&sessionInfo().user?.role==="owner"){refreshGatewayReadings();void refreshTuyaInventoryStatus();void refreshShellyInventoryStatus({quiet:true});void refreshSmartProductCatalog();}
@@ -2943,6 +3060,7 @@ $("#page-content").addEventListener("click", async e => {
   const workspaceButton=e.target.closest("[data-ws-action]");
   if(workspaceButton){if(['open-room','open-device'].includes(workspaceButton.dataset.wsAction))workspace.house.returnScrollY=window.scrollY;const result=handleWorkspaceAction(workspaceButton.dataset.wsAction,workspaceButton);if(result?.edit)openContextEditor(result.edit.type,result.edit.id);if(result?.navigate)navigate(result.navigate);if(result?.message){const notice=$("#notice");notice.hidden=false;notice.textContent=result.message;setTimeout(()=>{notice.hidden=true;},3500);}if(result?.rerender)render();return;}
   if(e.target.closest("#open-weather")) $("#weather-dialog").showModal();
+  if(e.target.closest("#open-home-weather-dialog")) openHomeWeatherDialog();
   if(e.target.closest("#open-production")) openProductionDialog();
   const toggle=e.target.closest("[data-fav-toggle]");
   if(toggle && state.mode==="SIMULATED") {const device=state.favoriteDevices.find(d=>d.id===toggle.dataset.favToggle);if(device){device.pct=device.pct>0?0:75;render();}}
@@ -2999,6 +3117,7 @@ $("#page-content").addEventListener("click",e=>{
   if(houseTab){houseView.tab=houseTab.dataset.houseTab;houseView.roomId=null;render();return;}
   if(e.target.closest('[data-action="edit-house"]')){openContextEditor("house","house");return;}
   const siteAction=e.target.closest("[data-site-action]");if(siteAction){handleSiteStructureAction(siteAction).catch(error=>{const notice=$("#notice");notice.hidden=false;notice.textContent=`Não foi possível guardar a estrutura no Gateway: ${error.message}`;});return;}
+  const energyTab=e.target.closest("[data-energy-area-tab]");if(energyTab){const id=energyTab.dataset.energyAreaTab;if(ENERGY_AREA_TABS.some(([tab])=>tab===id)){energyAreaActiveTab=id;state.page="energia";render();return;}}
   const btn=e.target.closest("[data-page]");if(btn)navigate(btn.dataset.page);
 });
 function finishHousePlanPointer(e){
@@ -3050,7 +3169,7 @@ $("#gateway-check").addEventListener("click",async()=>{
     } catch {}
     let endpoint=primary, result=null, lastEndpointKind="Other";
     for(const candidate of candidates){
-      gatewayResult(candidate===primary.origin?"A verificar /api/v1/health e /api/v1/info…":"Endpoint LAN indisponível; a tentar o endereço Tailscale…");
+      gatewayResult(candidate===primary.origin?"A verificar /api/v1/info…":"Endpoint anterior indisponível; a tentar o próximo endereço…");
       result=await gatewayManager.check(candidate);
       const endpointKind = candidate === location.origin && location.hostname.endsWith("github.io") ? "Hosted"
         : new URL(candidate).hostname.toLowerCase().endsWith(".ts.net") ? "Tailscale"
@@ -5316,7 +5435,7 @@ updateGatewayStatus(gatewayManager.state);
 if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("./service-worker.js").catch(()=>{});
 render();
 hydrateWorkspacePhotos();
-if (sessionInfo().authenticated) { void hydrateHomeDisplayCache(); void refreshGatewayReadings(); }
+void runStartupSequence();
 setInterval(() => {
   const lastRefresh=Date.parse(state.lastUpdated||"");
   if (document.visibilityState === "visible" && !["mineradoras","gestao-excedentes"].includes(state.page) && sessionInfo().authenticated && !state.refreshing && (!Number.isFinite(lastRefresh) || Date.now()-lastRefresh>=10_000)) {

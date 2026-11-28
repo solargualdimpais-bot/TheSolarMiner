@@ -696,8 +696,8 @@ def _solar_weather(latitude: float | None, longitude: float | None) -> dict[str,
         query = urllib.parse.urlencode({
             "latitude": f"{latitude:.5f}", "longitude": f"{longitude:.5f}",
             "hourly": "shortwave_radiation,direct_normal_irradiance,diffuse_radiation,temperature_2m,apparent_temperature,relative_humidity_2m,cloud_cover,wind_speed_10m,weather_code",
-            "daily": "sunrise,sunset", "past_hours": 4,
-            "forecast_hours": 72, "timezone": "auto", "temperature_unit": "celsius", "wind_speed_unit": "kmh",
+            "daily": "sunrise,sunset,weather_code,temperature_2m_max,temperature_2m_min", "past_hours": 4,
+            "forecast_days": 4, "forecast_hours": 72, "timezone": "auto", "temperature_unit": "celsius", "wind_speed_unit": "kmh",
         })
         request = urllib.request.Request(
             f"https://api.open-meteo.com/v1/forecast?{query}",
@@ -789,15 +789,40 @@ def _solar_weather(latitude: float | None, longitude: float | None) -> dict[str,
             daily_dates = daily.get("time") if isinstance(daily, dict) else None
             sunrise = daily.get("sunrise") if isinstance(daily, dict) else None
             sunset = daily.get("sunset") if isinstance(daily, dict) else None
+            daily_weather_codes = daily.get("weather_code") if isinstance(daily, dict) else None
+            daily_temperature_max = daily.get("temperature_2m_max") if isinstance(daily, dict) else None
+            daily_temperature_min = daily.get("temperature_2m_min") if isinstance(daily, dict) else None
             solar_days = {}
             if (isinstance(daily_dates, list) and isinstance(sunrise, list) and isinstance(sunset, list)
                     and len(daily_dates) == len(sunrise) == len(sunset) <= 5):
                 solar_days = {str(day): {"sunrise": rise, "sunset": set_at}
                               for day, rise, set_at in zip(daily_dates, sunrise, sunset)
                               if isinstance(day, str) and isinstance(rise, str) and isinstance(set_at, str)}
+            daily_forecast = []
+            daily_arrays = (sunrise, sunset, daily_weather_codes, daily_temperature_min, daily_temperature_max)
+            if (isinstance(daily_dates, list) and all(isinstance(values, list) for values in daily_arrays)
+                    and len(daily_dates) == len(sunrise) == len(sunset) == len(daily_weather_codes)
+                    == len(daily_temperature_min) == len(daily_temperature_max) <= 5):
+                for day, rise, set_at, code, minimum, maximum in zip(daily_dates, *daily_arrays):
+                    if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                        continue
+                    if not isinstance(rise, str): rise = None
+                    if not isinstance(set_at, str): set_at = None
+                    if isinstance(code, bool) or not isinstance(code, int) or not 0 <= code <= 99:
+                        code = None
+                    if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
+                            or not math.isfinite(minimum) or not -100 <= minimum <= 70):
+                        minimum = None
+                    if (isinstance(maximum, bool) or not isinstance(maximum, (int, float))
+                            or not math.isfinite(maximum) or not -100 <= maximum <= 70):
+                        maximum = None
+                    daily_forecast.append({"date": day, "sunrise": rise, "sunset": set_at,
+                                           "weather_code": code,
+                                           "temperature_min_c": float(minimum) if minimum is not None else None,
+                                           "temperature_max_c": float(maximum) if maximum is not None else None})
             result = {"provider": "Open-Meteo", "state": "available", "timezone": payload.get("timezone", "UTC"),
                       "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                      "solar_days": solar_days, "hourly": points}
+                      "solar_days": solar_days, "daily_forecast": daily_forecast, "hourly": points}
         except (OSError, TimeoutError, urllib.error.URLError, ValueError, UnicodeError, json.JSONDecodeError):
             result = {"provider": "Open-Meteo", "state": "unavailable", "hourly": []}
         _WEATHER_CACHE.update({"key": cache_key, "expires_at": time.monotonic() + 600, "value": result})
@@ -2999,7 +3024,10 @@ def build_summary(conn: sqlite3.Connection, history_hours: int = 24,
             "latest_readings": {**inverter_readings, **battery_readings},
             "forecast": {"weather": {"state": weather.get("state") if weather else "location_not_configured",
                          "provider": weather.get("provider") if weather else None,
-                         "fetched_at": weather.get("fetched_at") if weather else None, "current": weather_current},
+                         "fetched_at": weather.get("fetched_at") if weather else None,
+                         "timezone": weather.get("timezone") if weather else None,
+                         "daily_forecast": weather.get("daily_forecast", []) if weather else [],
+                         "current": weather_current},
                          "solar_power": forecast, "solar_projection_15m": solar_projection_15m,
                          "solar_expected": {"hourly_values": solar_expected_points,
                          "confidence": "LOW_INDICATIVE" if solar_expected_points else "UNAVAILABLE"},

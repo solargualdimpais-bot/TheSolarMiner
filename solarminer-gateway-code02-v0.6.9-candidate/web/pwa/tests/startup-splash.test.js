@@ -1,0 +1,32 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+
+const app = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+const css = fs.readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+
+test('startup splash welcomes the signed-in user and reports the actual Gateway probe outcome', () => {
+  assert.match(html, /id="startup-splash"[^>]*aria-live="polite"/);
+  assert.match(html, /id="startup-welcome"/);
+  assert.match(html, /assets\/icon\.svg/);
+  assert.match(html, /id="startup-step"/);
+  assert.match(app, /startupGatewayCandidates\(endpoint,!sessionInfo\(\)\.authenticated\)/);
+  assert.match(app, /browser_network_error/);
+  assert.match(app, /Falha de transporte do browser \(rede, DNS, TLS ou CORS\)/);
+  assert.match(app, /Um endereço alternativo guardado respondeu/);
+  assert.match(app, /Bem-vindo, \$\{username\}/);
+  assert.match(app, /A testar comunicação com o Gateway/);
+  assert.match(app, /await gatewayManager\.check\(candidate\)/);
+  assert.match(app, /Gateway encontrado/);
+  assert.match(app, /Gateway indisponível neste momento/);
+  assert.match(app, /void runStartupSequence\(\)/);
+});
+
+test('startup splash leaves with a sunset-style fade and respects reduced motion', () => {
+  assert.match(app, /splash\.classList\.add\("is-leaving"\)/);
+  assert.match(app, /splash\.hidden=true/);
+  assert.match(css, /\.startup-splash\.is-leaving\{opacity:0/);
+  assert.match(css, /\.startup-sun-rays[\s\S]*animation:startup-rays-turn/);
+  assert.match(css, /prefers-reduced-motion:reduce\)\{\.startup-splash/);
+});

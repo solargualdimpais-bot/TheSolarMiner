@@ -138,6 +138,16 @@ test('live Home uses compact square weather and production cards with a lighter 
   assert.doesNotMatch(app, /main-content \.live-property-hero/);
 });
 
+test('live Home weather card opens a detailed current and three-day forecast dialog', () => {
+  const app=read('app.js'),html=read('index.html'),css=read('styles.css');
+  assert.match(app,/id="open-home-weather-dialog"/);
+  assert.match(app,/function openHomeWeatherDialog\(\)/);
+  assert.match(app,/daily\.filter\(day=>typeof day\.date==="string"&&day\.date>today\)\.slice\(0,3\)/);
+  for(const token of ['temperature_min_c','temperature_max_c','wind_speed_kmh','sunrise','sunset','weatherGatewayDateTime'])assert.ok(app.includes(token),token);
+  assert.match(html,/id="home-weather-dialog"/);
+  assert.match(css,/\.weather-forecast-grid\{display:grid;grid-template-columns:repeat\(3,minmax\(0,1fr\)\)/);
+});
+
 test('Owner battery bank pop-up persists add, edit and remove actions', () => {
   const app = read('app.js');
   assert.match(app, /area-battery-bank-dialog/);

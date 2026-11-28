@@ -24,6 +24,22 @@ test('v0.5.2 ENERGY provides all seven horizontal tabs on summary and equipment 
   }
 });
 
+test('Energy page exposes each existing area as an in-page tab and keeps daily exploration separate', () => {
+  for (const id of ['energia','exploracao-diaria','engine','gestao-excedentes','inversores','baterias','paineis-solares','mineradoras','ev','aqs','soalho-radiante']) {
+    assert.ok(app.includes(`["${id}"`), `Energy tab ${id} should be registered`);
+  }
+  assert.match(app, /function renderEnergyAreaTabs\(active\)/);
+  assert.match(app, /data-energy-area-tab="\$\{id\}"/);
+  assert.match(app, /energyAreaActiveTab=id;state.page="energia";render\(\)/);
+  assert.match(app, /if\(page==="energia"&&energyAreaActiveTab!=="energia"\)/);
+  assert.match(app, /renderEnergyAreaTabs\(page\)/);
+  assert.match(app, /renderEnergyAreaTabs\("engine"\)/);
+  assert.match(app, /renderEnergyAreaTabs\("gestao-excedentes"\)/);
+  assert.match(app, /const liveAreaPages=\["energia","exploracao-diaria"/);
+  assert.match(app, /const dailyExplorer=page==="exploracao-diaria"/);
+  assert.doesNotMatch(app, /<h2>Explorar áreas<\/h2>/);
+});
+
 test('v0.5.2 DEVICES is a compact horizontal room selector and equipment list', () => {
   const html = renderWorkspacePage('devices');
   assert.match(html, /ws-horizontal-tabs/);

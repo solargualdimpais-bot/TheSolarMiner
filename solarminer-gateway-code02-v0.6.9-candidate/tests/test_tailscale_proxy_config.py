@@ -54,9 +54,14 @@ def test_nginx_proxies_verify_backend_using_certificate_dns_san():
     assert "proxy_ssl_name localhost;" in tailscale_script
     assert "proxy_ssl_name 127.0.0.1;" not in tailscale_script
 
-    # A Gateway upgraded from the old package must rewrite its existing
-    # Tailscale vhost even when the public certificate is still valid.
-    assert 'if [ "$certificate_changed" -eq 0 ] && cmp -s "$work/nginx.conf" "$CONFIG";' in tailscale_script
+    # A no-op is safe only after Nginx is active and the exact candidate was
+    # previously applied successfully. Failed reloads must be retried.
+    assert 'APPLIED=/run/solarminer-tailscale-cert.applied' in tailscale_script
+    assert 'candidate_fingerprint=$(cat "$work/nginx.conf" "$CERT" "$KEY" | sha256sum' in tailscale_script
+    assert 'systemctl is-active --quiet nginx.service && [ -r "$APPLIED" ]' in tailscale_script
+    assert 'mv -f "$APPLIED.new" "$APPLIED"' in tailscale_script
+    assert 'fail "certificate_request_failed_and_no_valid_certificate"' in tailscale_script
+    assert 'if [ "$certificate_changed" -eq 0 ] && cmp -s "$work/nginx.conf" "$CONFIG";' not in tailscale_script
     assert 'if [ "$cert_valid" -ne 1 ]; then' in tailscale_script
     assert "systemctl enable --now solarminer-tailscale-cert.timer" in postinst
     assert "systemctl disable --now solarminer-public-tls-renew.timer" in postinst

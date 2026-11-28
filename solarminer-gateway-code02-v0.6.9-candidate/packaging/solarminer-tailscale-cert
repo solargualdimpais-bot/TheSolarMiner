@@ -5,6 +5,7 @@ CONFIG=/etc/nginx/conf.d/solarminer-tailscale.conf
 CERT=/etc/solarminer/tailscale.crt
 KEY=/etc/solarminer/tailscale.key
 LOG=/var/log/solarminer-tailscale-cert.log
+APPLIED=/run/solarminer-tailscale-cert.applied
 mkdir -p /var/log
 touch "$LOG"
 chmod 0600 "$LOG"
@@ -19,26 +20,62 @@ if d.get("BackendState") != "Running" or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]
 print(n)
 ') || { log "No Tailscale MagicDNS name is active; certificate setup will retry."; exit 0; }
 cert_valid=0
-if [ -s "$CERT" ] && [ -s "$KEY" ] && openssl x509 -in "$CERT" -noout -checkhost "$dns_name" >/dev/null 2>&1 &&
-   openssl x509 -in "$CERT" -noout -checkend 259200 >/dev/null 2>&1; then
-  cert_valid=1
+cert_currently_valid=0
+if [ -s "$CERT" ] && [ -s "$KEY" ] && openssl x509 -in "$CERT" -noout -checkhost "$dns_name" >/dev/null 2>&1; then
+  if openssl x509 -in "$CERT" -noout -checkend 0 >/dev/null 2>&1; then cert_currently_valid=1; fi
+  if openssl x509 -in "$CERT" -noout -checkend 259200 >/dev/null 2>&1; then cert_valid=1; fi
 fi
 work=$(mktemp -d /etc/solarminer/.tailscale-cert.XXXXXX)
-trap 'rm -rf "$work"' EXIT HUP INT TERM
 certificate_changed=0
+certificate_request_succeeded=1
+had_previous_cert=0
+had_previous_key=0
+had_previous_config=0
+config_installed=0
+deployment_committed=0
+restore_tls_material() {
+  if [ "$certificate_changed" -eq 1 ]; then
+    if [ "$had_previous_cert" -eq 1 ]; then cp -p "$work/tailscale.previous.crt" "$CERT"; else rm -f "$CERT"; fi
+    if [ "$had_previous_key" -eq 1 ]; then cp -p "$work/tailscale.previous.key" "$KEY"; else rm -f "$KEY"; fi
+    certificate_changed=0
+  fi
+}
+cleanup() {
+  result=$?
+  if [ "$deployment_committed" -ne 1 ]; then
+    if [ "$config_installed" -eq 1 ]; then
+      if [ "$had_previous_config" -eq 1 ] && [ -f "$work/nginx.previous.conf" ]; then mv -f "$work/nginx.previous.conf" "$CONFIG"; else rm -f "$CONFIG"; fi
+    fi
+    restore_tls_material
+  fi
+  rm -rf "$work"
+  exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 if [ "$cert_valid" -ne 1 ]; then
   log "Requesting/renewing HTTPS certificate for configured Tailscale MagicDNS identity."
   "$TAILSCALE" cert --min-validity=72h --cert-file="$work/tailscale.crt" --key-file="$work/tailscale.key" "$dns_name" >>"$LOG" 2>&1 || {
+    certificate_request_succeeded=0
     log "Tailscale certificate request failed. Enable HTTPS certificates for this tailnet in its admin console; the timer will retry."
-    exit 0
+    if [ "$cert_currently_valid" -eq 1 ]; then
+      log "Keeping the still-valid matching certificate and continuing to reconcile Nginx."
+    else
+      fail "certificate_request_failed_and_no_valid_certificate"
+    fi
   }
-  [ -s "$work/tailscale.crt" ] && [ -s "$work/tailscale.key" ] || fail "certificate_files_missing"
-  openssl x509 -in "$work/tailscale.crt" -noout -checkhost "$dns_name" >/dev/null 2>&1 || fail "certificate_hostname_mismatch"
-  install -o root -g root -m 0644 "$work/tailscale.crt" "$CERT.new"
-  install -o root -g root -m 0600 "$work/tailscale.key" "$KEY.new"
-  mv -f "$CERT.new" "$CERT"
-  mv -f "$KEY.new" "$KEY"
-  certificate_changed=1
+  if [ "$certificate_request_succeeded" -eq 1 ] && [ -s "$work/tailscale.crt" ] && [ -s "$work/tailscale.key" ]; then
+    openssl x509 -in "$work/tailscale.crt" -noout -checkhost "$dns_name" >/dev/null 2>&1 || fail "certificate_hostname_mismatch"
+    if [ -f "$CERT" ] && [ ! -L "$CERT" ]; then cp -p "$CERT" "$work/tailscale.previous.crt"; had_previous_cert=1; fi
+    if [ -f "$KEY" ] && [ ! -L "$KEY" ]; then cp -p "$KEY" "$work/tailscale.previous.key"; had_previous_key=1; fi
+    certificate_changed=1
+    install -o root -g root -m 0644 "$work/tailscale.crt" "$CERT.new"
+    install -o root -g root -m 0600 "$work/tailscale.key" "$KEY.new"
+    mv -f "$CERT.new" "$CERT"
+    mv -f "$KEY.new" "$KEY"
+  elif [ "$cert_currently_valid" -ne 1 ]; then
+    fail "certificate_files_missing"
+  fi
 fi
 cat >"$work/nginx.conf" <<EOF
 server {
@@ -85,31 +122,52 @@ server {
     }
 }
 EOF
-if [ "$certificate_changed" -eq 0 ] && cmp -s "$work/nginx.conf" "$CONFIG"; then
+candidate_fingerprint=$(cat "$work/nginx.conf" "$CERT" "$KEY" | sha256sum | awk '{print $1}')
+if [ "$certificate_changed" -eq 0 ] && cmp -s "$work/nginx.conf" "$CONFIG" &&
+   systemctl is-active --quiet nginx.service && [ -r "$APPLIED" ] &&
+   [ "$(cat "$APPLIED" 2>/dev/null || true)" = "$candidate_fingerprint" ]; then
   exit 0
 fi
 install -o root -g root -m 0644 "$work/nginx.conf" "$CONFIG.new"
-had_previous_config=0
 if [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ]; then
   cp -p "$CONFIG" "$work/nginx.previous.conf"
   had_previous_config=1
 fi
 mv -f "$CONFIG.new" "$CONFIG"
+config_installed=1
 nginx_diagnostic=$(nginx -t 2>&1) || {
   printf '%s\n' "$nginx_diagnostic" | tee -a "$LOG"
   if [ "$had_previous_config" -eq 1 ]; then
     mv -f "$work/nginx.previous.conf" "$CONFIG"
+    config_installed=0
     log "Rejected Tailscale Nginx candidate; previous configuration restored."
   else
     rm -f "$CONFIG"
+    config_installed=0
     log "Rejected Tailscale Nginx candidate; no previous configuration existed."
   fi
+  restore_tls_material
   fail "nginx_configuration_invalid; see preceding nginx -t output"
 }
 printf '%s\n' "$nginx_diagnostic" >>"$LOG"
 if ! systemctl is-active --quiet nginx.service; then
-  systemctl start nginx.service || fail "nginx_start_failed"
+  if ! systemctl start nginx.service; then
+    if [ "$had_previous_config" -eq 1 ]; then mv -f "$work/nginx.previous.conf" "$CONFIG"; else rm -f "$CONFIG"; fi
+    config_installed=0
+    restore_tls_material
+    fail "nginx_start_failed"
+  fi
 else
-  systemctl reload nginx.service || fail "nginx_reload_failed"
+  if ! systemctl reload nginx.service; then
+    if [ "$had_previous_config" -eq 1 ]; then mv -f "$work/nginx.previous.conf" "$CONFIG"; else rm -f "$CONFIG"; fi
+    config_installed=0
+    restore_tls_material
+    if systemctl is-active --quiet nginx.service; then systemctl reload nginx.service || log "ERROR: previous Nginx configuration could not be reloaded after candidate failure."; fi
+    fail "nginx_reload_failed"
+  fi
 fi
+deployment_committed=1
+printf '%s\n' "$candidate_fingerprint" >"$APPLIED.new"
+chmod 0600 "$APPLIED.new"
+mv -f "$APPLIED.new" "$APPLIED"
 log "HTTPS certificate and Nginx Tailscale endpoint are ready."

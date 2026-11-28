@@ -98,19 +98,23 @@ export async function probeGateway(urlValue, { fetchImpl = globalThis.fetch, tim
       if (!error?.probeStep) {
         const outcome = error?.name === "AbortError" ? "timeout" : error?.name === "TypeError" ? "browser_network_error" : "request_error";
         const step = { occurred_at: new Date().toISOString(), route: path, outcome, error_name: String(error?.name || "Error").slice(0, 32), latency_ms: Date.now() - stepStarted };
-        probeSteps.push(step); error.probeStep = step;
+        probeSteps.push(step);
+        // Native fetch errors can be frozen/read-only in some browsers. Never
+        // mutate the original transport exception while attaching diagnostics.
+        const wrapped = new Error("GATEWAY_PROBE_FAILED");
+        wrapped.name = error?.name || "Error";
+        wrapped.probeStep = step;
+        throw wrapped;
       }
       throw error;
     } finally { clearTimeout(timer); }
   };
   try {
-    const healthResponse = await getJson("/api/v1/health");
-    if (healthResponse.authRequired) return { state: CONNECTION_STATES.AUTH_REQUIRED, reachable: true, identityValidated: false, probeSteps, elapsedMs: Date.now() - startedAt };
-    const health = healthResponse.body;
-    if (health.status !== "ok" || typeof health.version !== "string") {
-      const step = probeSteps.at(-1); if (step) step.outcome = "gateway_contract_error";
-      throw new Error("INVALID_HEALTH");
-    }
+    // This is a connectivity check, not the updater's liveness gate. The
+    // health route also waits for the privileged component verifier, whose
+    // socket timeout is longer than this browser probe timeout. Use the
+    // lightweight identity route so a slow verifier cannot make a reachable
+    // Gateway appear offline in the PWA.
     const infoResponse = await getJson("/api/v1/info");
     if (infoResponse.authRequired) return { state: CONNECTION_STATES.AUTH_REQUIRED, reachable: true, identityValidated: false, probeSteps, elapsedMs: Date.now() - startedAt };
     const info = infoResponse.body;
@@ -185,23 +189,30 @@ export class GatewayConnectionManager {
   constructor({ probe = probeGateway, onState = () => {}, retryDelays = [1000, 2000, 4000, 8000, 16000] } = {}) {
     this.probe = probe; this.onState = onState; this.retryDelays = [...retryDelays];
     this.state = { state: CONNECTION_STATES.DEMO, reachable: false, identityValidated: false, simulated: true };
-    this.inFlight = null; this.retryIndex = 0; this.endpoint = null;
+    this.inFlight = new Map(); this.retryIndex = 0; this.retryIndexes = new Map(); this.endpoint = null;
   }
   setState(next) { this.state = { ...next }; this.onState(this.state); return this.state; }
   async check(url) {
-    if (this.inFlight) return this.inFlight;
-    this.endpoint = url;
+    let key;
+    try { key = validateGatewayUrl(url).origin; } catch { key = String(url); }
+    if (this.inFlight.has(key)) return this.inFlight.get(key);
+    this.endpoint = key;
     this.setState({ state: CONNECTION_STATES.SEARCHING, reachable: false, identityValidated: false, simulated: false });
-    this.inFlight = (async () => {
+    const pending = (async () => {
       const result = await this.probe(url);
-      this.retryIndex = result.reachable ? 0 : Math.min(this.retryIndex + 1, this.retryDelays.length - 1);
-      return this.setState({ ...result, simulated: false });
+      const index = this.retryIndexes.get(key) || 0;
+      const next = result.reachable ? 0 : Math.min(index + 1, this.retryDelays.length - 1);
+      this.retryIndexes.set(key, next);
+      this.retryIndex = next;
+      const nextState = { ...result, simulated: false };
+      return this.endpoint === key ? this.setState(nextState) : nextState;
     })();
-    try { return await this.inFlight; } finally { this.inFlight = null; }
+    this.inFlight.set(key, pending);
+    try { return await pending; } finally { if (this.inFlight.get(key) === pending) this.inFlight.delete(key); }
   }
   nextRetryDelay() { return this.retryDelays[this.retryIndex] ?? this.retryDelays.at(-1) ?? 16000; }
-  useDemo() { this.endpoint = null; this.retryIndex = 0; return this.setState({ state: CONNECTION_STATES.DEMO, reachable: false, identityValidated: false, simulated: true }); }
-  clear() { this.endpoint = null; this.retryIndex = 0; return this.setState({ state: CONNECTION_STATES.UNASSOCIATED, reachable: false, identityValidated: false, simulated: false }); }
+  useDemo() { this.endpoint = null; this.retryIndex = 0; this.retryIndexes.clear(); return this.setState({ state: CONNECTION_STATES.DEMO, reachable: false, identityValidated: false, simulated: true }); }
+  clear() { this.endpoint = null; this.retryIndex = 0; this.retryIndexes.clear(); return this.setState({ state: CONNECTION_STATES.UNASSOCIATED, reachable: false, identityValidated: false, simulated: false }); }
 }
 
 export const PRESENCE_API_STATUS = Object.freeze({ available: true, endpoint: "/api/v1/presence/heartbeat", readEndpoint: "/api/v1/presence/me", reason: "A API de presença exige sessão autenticada e só declara atividade recente desta sessão; não prova presença física nem método LAN/REMOTO.", physicalPresenceSupported: false, connectionMethod: "unknown" });

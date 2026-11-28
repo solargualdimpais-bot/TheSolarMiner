@@ -4,6 +4,7 @@ import sqlite3
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -24,6 +25,46 @@ def insert_reading(conn, equipment_id, field, value, unit, observed_at):
         "field": field, "value": value, "unit": unit, "observed_at": observed_at,
         "source": "DEYE_MODBUS_FC03_CANDIDATE_MAP", "trust": "LIVE_UNVERIFIED",
     })
+
+
+def test_solar_weather_returns_daily_forecast_and_sun_times_for_next_days(monkeypatch):
+    payload = {
+        "timezone": "Europe/Lisbon",
+        "hourly": {"time": ["2026-11-28T12:00", "2026-11-28T13:00"],
+                   "shortwave_radiation": [300, 400], "temperature_2m": [14, 15],
+                   "apparent_temperature": [13, 14], "wind_speed_10m": [12, 15],
+                   "weather_code": [2, 3]},
+        "daily": {"time": ["2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01"],
+                  "sunrise": ["2026-11-28T07:30", "2026-11-29T07:31", "2026-11-30T07:32", "2026-12-01T07:33"],
+                  "sunset": ["2026-11-28T17:15", "2026-11-29T17:14", "2026-11-30T17:13", "2026-12-01T17:12"],
+                  "weather_code": [2, 51, 3, 61],
+                  "temperature_2m_min": [9, 8, 6, 5],
+                  "temperature_2m_max": [16, 14, 13, 14]},
+    }
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def read(self, _limit): return json.dumps(payload).encode()
+
+    requests = []
+    monkeypatch.setattr(energy_engine.urllib.request, "urlopen",
+                        lambda request, timeout: (requests.append((request, timeout)) or Response()))
+    monkeypatch.setitem(energy_engine._WEATHER_CACHE, "key", None)
+    monkeypatch.setitem(energy_engine._WEATHER_CACHE, "expires_at", 0.0)
+    result = energy_engine._solar_weather(38.7, -9.1)
+
+    query = parse_qs(urlparse(requests[0][0].full_url).query)
+    assert requests[0][1] == 4
+    assert query["forecast_days"] == ["4"]
+    assert "weather_code" in query["daily"][0]
+    assert "temperature_2m_min" in query["daily"][0]
+    assert "temperature_2m_max" in query["daily"][0]
+    assert result["timezone"] == "Europe/Lisbon"
+    assert result["daily_forecast"][1] == {
+        "date": "2026-11-29", "sunrise": "2026-11-29T07:31", "sunset": "2026-11-29T17:14",
+        "weather_code": 51, "temperature_min_c": 8.0, "temperature_max_c": 14.0,
+    }
+    assert result["solar_days"]["2026-11-29"]["sunset"] == "2026-11-29T17:14"
 
 
 def test_tuya_confirmed_energy_preset_scales_dps_but_preserves_raw_values_and_trust():

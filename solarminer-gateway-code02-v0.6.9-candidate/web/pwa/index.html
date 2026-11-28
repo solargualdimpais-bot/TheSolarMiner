@@ -15,6 +15,16 @@
   <title>The Solar Miner</title>
 </head>
 <body>
+  <section id="startup-splash" class="startup-splash" role="status" aria-live="polite" aria-label="Inicialização do Solar Miner">
+    <div class="startup-splash-content">
+      <p id="startup-welcome" class="startup-welcome">Bem-vindo ao Solar Miner</p>
+      <div class="startup-sun" aria-hidden="true"><span class="startup-sun-rays"></span><img src="assets/icon.svg" alt=""></div>
+      <strong class="startup-brand">The Solar Miner</strong>
+      <p id="startup-step" class="startup-step">A inicializar a PWA…</p>
+      <span id="startup-detail" class="startup-detail">A preparar a aplicação</span>
+      <span class="startup-horizon" aria-hidden="true"></span>
+    </div>
+  </section>
   <div class="app-shell">
     <aside class="sidebar">
       <a class="brand" href="#inicio" aria-label="The Solar Miner, início">
@@ -244,6 +254,9 @@
   <dialog id="weather-dialog" class="settings-dialog compact-dialog">
     <form method="dialog" class="dialog-header"><div><p class="eyebrow">CLIMA · SIMULADO</p><h2>Condição do céu</h2></div><button class="icon-button" value="cancel" aria-label="Fechar">×</button></form>
     <div class="dialog-body"><p class="field-note">Estas condições são fictícias e servem apenas para experimentar a interface.</p><div class="weather-options" role="group" aria-label="Escolher condição simulada"><button type="button" data-sky="limpo">☀️ <span>Limpo</span></button><button type="button" data-sky="pouco nublado" class="selected">⛅ <span>Pouco nublado</span></button><button type="button" data-sky="muito nublado">☁️ <span>Muito nublado</span></button><button type="button" data-sky="tempestade">⛈️ <span>Trovoada</span></button></div><div class="security-callout">SIMULATED · LOCAL ONLY. Não existe ligação a um serviço meteorológico.</div></div>
+  </dialog>
+  <dialog id="home-weather-dialog" class="settings-dialog weather-detail-dialog" aria-label="Previsão meteorológica detalhada">
+    <div id="home-weather-dialog-content"></div>
   </dialog>
   <dialog id="production-dialog" class="settings-dialog compact-dialog">
     <form method="dialog" class="dialog-header"><div><p class="eyebrow">PRODUÇÃO · SIMULATED</p><h2>Últimas 3h + previsão visual</h2></div><button class="icon-button" value="cancel" aria-label="Fechar">×</button></form>
