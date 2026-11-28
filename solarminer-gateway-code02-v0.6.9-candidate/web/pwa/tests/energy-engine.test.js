@@ -29,6 +29,10 @@ test("Owner PWA uses Gateway readings and keeps equipment associations available
   assert.match(app, /<small>Solar restante<\/small>/);
   assert.match(app, /<small>Potencial restante<\/small>/);
   assert.match(app, /<small>Saldo após consumo<\/small>/);
+  assert.match(app, /solar_horizon_daily/);
+  assert.match(app, /Produção solar · próximas 24 h/);
+  assert.match(app, /Produção solar · próximas 48 h \(acumulado\)/);
+  assert.match(app, /próxima atualização no próximo pôr do sol/);
   assert.match(app, /Previsão do dia comparada com a produção medida/);
   assert.match(app, /data-engine-history-day="-1"/);
   assert.match(app, /class="engine-history-arrow left" data-engine-history-day="-1"/);

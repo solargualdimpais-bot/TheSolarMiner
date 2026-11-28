@@ -165,6 +165,56 @@ def test_solar_day_forecast_records_comparison_snapshots_and_respects_cache():
     assert conn.execute("SELECT COUNT(*) FROM energy_solar_day_forecasts").fetchone()[0] == 1
 
 
+def test_solar_horizon_forecast_is_captured_at_sunset_and_persists_until_next_sunset():
+    conn = database()
+    sunset = datetime.fromisoformat("2026-05-01T20:00:00+00:00")
+    weather = {"state": "available",
+               "solar_days": {"2026-05-01": {"sunset": "2026-05-01T20:00"}}}
+    points = [{"observed_at": (sunset.astimezone(timezone.utc) + timedelta(hours=hour)).isoformat(), "value": 1.0}
+              for hour in range(72)]
+
+    before_sunset = energy_engine._solar_horizon_forecast_snapshot(
+        conn, weather, points, "LOW_INDICATIVE", as_of=sunset - timedelta(minutes=1))
+    assert before_sunset is None
+
+    captured = energy_engine._solar_horizon_forecast_snapshot(
+        conn, weather, points, "MEDIUM_INDICATIVE", as_of=sunset + timedelta(minutes=5))
+    assert captured["state"] == "ESTIMATED"
+    assert captured["next_24h_kwh"] == 24.0
+    assert captured["next_48h_kwh"] == 48.0
+    assert captured["confidence"] == "MEDIUM_INDICATIVE"
+
+    later_same_day = energy_engine._solar_horizon_forecast_snapshot(
+        conn, weather, [{"observed_at": points[0]["observed_at"], "value": 0}], "LOW_INDICATIVE",
+        as_of=sunset + timedelta(hours=3))
+    assert later_same_day == captured
+    assert conn.execute(f"SELECT COUNT(*) FROM {energy_engine.SOLAR_HORIZON_FORECAST_TABLE}").fetchone()[0] == 1
+
+    next_sunset = sunset + timedelta(days=1)
+    next_weather = {**weather, "solar_days": {"2026-05-02": {"sunset": "2026-05-02T20:00"}}}
+    refreshed = energy_engine._solar_horizon_forecast_snapshot(
+        conn, next_weather, points, "LOW_INDICATIVE", as_of=next_sunset + timedelta(minutes=5))
+    assert refreshed["local_date"] == "2026-05-02"
+    assert refreshed["next_24h_kwh"] == 24.0
+    assert conn.execute(f"SELECT COUNT(*) FROM {energy_engine.SOLAR_HORIZON_FORECAST_TABLE}").fetchone()[0] == 2
+
+
+def test_solar_horizon_forecast_does_not_freeze_incomplete_weather_horizon(monkeypatch):
+    conn = database()
+    sunset = datetime.fromisoformat("2026-05-01T20:00:00+00:00")
+    weather = {"state": "available",
+               "solar_days": {"2026-05-01": {"sunset": "2026-05-01T20:00"}}}
+    energy_engine.save_config(conn, {"site_latitude": 38.7, "site_longitude": -9.1, "pv_capacity_kw": 9.0})
+    monkeypatch.setattr(energy_engine, "_solar_weather", lambda *_args: weather)
+    points = [{"observed_at": (sunset.astimezone(timezone.utc) + timedelta(hours=hour)).isoformat(), "value": 1.0}
+              for hour in range(30)]
+    result = energy_engine._solar_horizon_forecast_snapshot(
+        conn, weather, points, "LOW_INDICATIVE", as_of=sunset + timedelta(minutes=5))
+    assert result is None
+    assert energy_engine.solar_horizon_snapshot_due(conn, as_of=sunset + timedelta(minutes=5)) is True
+    assert conn.execute(f"SELECT COUNT(*) FROM {energy_engine.SOLAR_HORIZON_FORECAST_TABLE}").fetchone()[0] == 0
+
+
 def test_solar_configuration_change_invalidates_cached_day_estimate():
     conn = database()
     conn.execute("INSERT INTO system_state(key,value) VALUES(?,?)",

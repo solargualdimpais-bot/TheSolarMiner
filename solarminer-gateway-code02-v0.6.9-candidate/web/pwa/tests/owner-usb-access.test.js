@@ -106,10 +106,10 @@ test("Intelligence status explains malformed Ollama runtime responses", () => {
 });
 
 test("new PWA static cache version is changed and USB limitations are documented", () => {
-  assert.match(serviceWorker, /the-solar-miner-static-v0\.5\.199-intelligence-boundary-diagnostics/);
+  assert.match(serviceWorker, /the-solar-miner-static-v0\.5\.200-sunset-24-48h-forecast/);
   assert.match(serviceWorker, /\.\/favorite-list\.js/);
-  assert.match(manifest, /v0\.5\.198/);
-  assert.equal(packageJson.version, "0.5.198");
+  assert.match(manifest, /v0\.5\.199/);
+  assert.equal(packageJson.version, "0.5.199");
   assert.doesNotMatch(html, /gateway-update-refresh|Atualizar estado/);
   assert.doesNotMatch(app, /gateway-update-refresh/);
   const docs = read("OWNER_USB_AND_ACCESS.md");

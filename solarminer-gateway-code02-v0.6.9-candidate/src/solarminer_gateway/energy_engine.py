@@ -18,6 +18,7 @@ from . import energy_registry, tuya_dps_registry
 
 ENGINE_CONFIG_KEY = "energy_engine_config"
 SOLAR_DAY_FORECAST_KEY = "energy_engine_solar_day_forecast"
+SOLAR_HORIZON_FORECAST_TABLE = "energy_solar_horizon_forecasts"
 TUYA_TELEMETRY_KEY = "energy_engine_tuya_telemetry"
 DEFAULT_CONFIG: dict[str, Any] = {
     "site_location_name": None, "site_latitude": None, "site_longitude": None,
@@ -694,8 +695,9 @@ def _solar_weather(latitude: float | None, longitude: float | None) -> dict[str,
             return _WEATHER_CACHE["value"]
         query = urllib.parse.urlencode({
             "latitude": f"{latitude:.5f}", "longitude": f"{longitude:.5f}",
-            "hourly": "shortwave_radiation,direct_normal_irradiance,diffuse_radiation,temperature_2m,apparent_temperature,relative_humidity_2m,cloud_cover,wind_speed_10m,weather_code", "past_hours": 4,
-            "forecast_hours": 48, "timezone": "auto", "temperature_unit": "celsius", "wind_speed_unit": "kmh",
+            "hourly": "shortwave_radiation,direct_normal_irradiance,diffuse_radiation,temperature_2m,apparent_temperature,relative_humidity_2m,cloud_cover,wind_speed_10m,weather_code",
+            "daily": "sunrise,sunset", "past_hours": 4,
+            "forecast_hours": 72, "timezone": "auto", "temperature_unit": "celsius", "wind_speed_unit": "kmh",
         })
         request = urllib.request.Request(
             f"https://api.open-meteo.com/v1/forecast?{query}",
@@ -718,7 +720,7 @@ def _solar_weather(latitude: float | None, longitude: float | None) -> dict[str,
             cloud_cover = hourly.get("cloud_cover") if isinstance(hourly, dict) else None
             wind_speed = hourly.get("wind_speed_10m") if isinstance(hourly, dict) else None
             weather_codes = hourly.get("weather_code") if isinstance(hourly, dict) else None
-            if not isinstance(times, list) or not isinstance(radiation, list) or len(times) != len(radiation) or len(times) > 64:
+            if not isinstance(times, list) or not isinstance(radiation, list) or len(times) != len(radiation) or len(times) > 96:
                 raise ValueError("weather_response_invalid")
             if temperature is None:
                 temperature = [None] * len(times)
@@ -783,8 +785,19 @@ def _solar_weather(latitude: float | None, longitude: float | None) -> dict[str,
                                "weather_code": code})
             if not points:
                 raise ValueError("weather_data_empty")
+            daily = payload.get("daily") if isinstance(payload, dict) else None
+            daily_dates = daily.get("time") if isinstance(daily, dict) else None
+            sunrise = daily.get("sunrise") if isinstance(daily, dict) else None
+            sunset = daily.get("sunset") if isinstance(daily, dict) else None
+            solar_days = {}
+            if (isinstance(daily_dates, list) and isinstance(sunrise, list) and isinstance(sunset, list)
+                    and len(daily_dates) == len(sunrise) == len(sunset) <= 5):
+                solar_days = {str(day): {"sunrise": rise, "sunset": set_at}
+                              for day, rise, set_at in zip(daily_dates, sunrise, sunset)
+                              if isinstance(day, str) and isinstance(rise, str) and isinstance(set_at, str)}
             result = {"provider": "Open-Meteo", "state": "available", "timezone": payload.get("timezone", "UTC"),
-                      "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "hourly": points}
+                      "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                      "solar_days": solar_days, "hourly": points}
         except (OSError, TimeoutError, urllib.error.URLError, ValueError, UnicodeError, json.JSONDecodeError):
             result = {"provider": "Open-Meteo", "state": "unavailable", "hourly": []}
         _WEATHER_CACHE.update({"key": cache_key, "expires_at": time.monotonic() + 600, "value": result})
@@ -1205,6 +1218,133 @@ def _ensure_solar_forecast_history(conn: sqlite3.Connection) -> None:
     if "potential_max_total_kwh" not in columns:
         conn.execute("ALTER TABLE energy_solar_day_forecasts ADD COLUMN potential_max_total_kwh REAL")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_solar_day_forecasts_time ON energy_solar_day_forecasts(calculated_at)")
+
+
+def _ensure_solar_horizon_forecasts(conn: sqlite3.Connection) -> None:
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS {SOLAR_HORIZON_FORECAST_TABLE} (
+        local_date TEXT PRIMARY KEY, calculated_at TEXT NOT NULL, sunset_at TEXT NOT NULL,
+        next_24h_kwh REAL NOT NULL, next_48h_kwh REAL NOT NULL,
+        confidence TEXT NOT NULL, forecast_json TEXT NOT NULL)""")
+
+
+def _site_timezone(weather: dict[str, Any] | None) -> Any:
+    timezone_name = weather.get("timezone") if isinstance(weather, dict) else None
+    try:
+        return ZoneInfo(timezone_name) if isinstance(timezone_name, str) else datetime.now().astimezone().tzinfo or timezone.utc
+    except (ZoneInfoNotFoundError, ValueError):
+        return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _sunset_for_local_date(weather: dict[str, Any], local_date: str, site_tz: Any) -> datetime | None:
+    days = weather.get("solar_days") if isinstance(weather, dict) else None
+    day = days.get(local_date) if isinstance(days, dict) else None
+    value = day.get("sunset") if isinstance(day, dict) else None
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return stamp.replace(tzinfo=site_tz) if stamp.tzinfo is None else stamp.astimezone(site_tz)
+    except (TypeError, ValueError):
+        return None
+
+
+def _stored_solar_horizon_forecast(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    _ensure_solar_horizon_forecasts(conn)
+    row = conn.execute(f"SELECT forecast_json FROM {SOLAR_HORIZON_FORECAST_TABLE} ORDER BY local_date DESC LIMIT 1").fetchone()
+    try:
+        value = json.loads(row[0]) if row else None
+        return value if isinstance(value, dict) else None
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
+def solar_horizon_snapshot_due(conn: sqlite3.Connection, as_of: datetime | None = None) -> bool:
+    """Check whether today's post-sunset solar horizon snapshot should be captured."""
+    config = get_config(conn)
+    configured_strings = config.get("pv_strings") if isinstance(config.get("pv_strings"), list) else []
+    configured_capacity = config.get("pv_capacity_kw")
+    has_capacity = (isinstance(configured_capacity, (int, float)) and not isinstance(configured_capacity, bool)
+                    and math.isfinite(configured_capacity) and configured_capacity > 0) or bool(configured_strings)
+    if not has_capacity:
+        return False
+    weather = _solar_weather(config.get("site_latitude"), config.get("site_longitude"))
+    if not weather or weather.get("state") != "available":
+        return False
+    now = as_of or datetime.now(timezone.utc)
+    now = now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    site_tz = _site_timezone(weather)
+    local_now = now.astimezone(site_tz)
+    _ensure_solar_horizon_forecasts(conn)
+    if conn.execute(f"SELECT 1 FROM {SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date=?", (local_now.date().isoformat(),)).fetchone():
+        return False
+    sunset = _sunset_for_local_date(weather, local_now.date().isoformat(), site_tz)
+    return sunset is not None and local_now >= sunset
+
+
+def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str, Any] | None,
+                                     solar_expected_points: list[dict[str, Any]], confidence: str,
+                                     as_of: datetime | None = None) -> dict[str, Any] | None:
+    """Persist one forecast at local sunset; retain it until the next sunset snapshot."""
+    _ensure_solar_horizon_forecasts(conn)
+    stored = _stored_solar_horizon_forecast(conn)
+    if not weather or weather.get("state") != "available":
+        return stored
+    now = as_of or datetime.now(timezone.utc)
+    now = now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    site_tz = _site_timezone(weather)
+    local_now = now.astimezone(site_tz)
+    local_date = local_now.date().isoformat()
+    existing = conn.execute(f"SELECT forecast_json FROM {SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date=?", (local_date,)).fetchone()
+    if existing:
+        try:
+            value = json.loads(existing[0])
+            return value if isinstance(value, dict) else stored
+        except (TypeError, json.JSONDecodeError):
+            return stored
+    sunset = _sunset_for_local_date(weather, local_date, site_tz)
+    if sunset is None or local_now < sunset:
+        return stored
+
+    points: list[tuple[datetime, float]] = []
+    for item in solar_expected_points:
+        stamp = _parse_utc(item.get("observed_at")) if isinstance(item, dict) else None
+        value = item.get("value") if isinstance(item, dict) else None
+        if stamp is not None and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+            points.append((stamp, float(value)))
+    points.sort(key=lambda item: item[0])
+    sunset_utc = sunset.astimezone(timezone.utc)
+    estimates = {}
+    coverage = {}
+    for hours in (24, 48):
+        end = sunset_utc + timedelta(hours=hours)
+        energy = 0.0
+        covered_hours = 0.0
+        for stamp, power_kw in points:
+            interval_end = stamp + timedelta(hours=1)
+            overlap = max(0.0, (min(end, interval_end) - max(sunset_utc, stamp)).total_seconds() / 3600)
+            if overlap:
+                energy += power_kw * overlap
+                covered_hours += overlap
+        coverage[hours] = min(1.0, covered_hours / hours)
+        estimates[hours] = energy
+    # Do not freeze an incomplete weather horizon; retry on the next background cycle.
+    if coverage[24] < 0.95 or coverage[48] < 0.95:
+        return stored
+    calculated_at = now.isoformat(timespec="seconds")
+    snapshot = {"state": "ESTIMATED", "local_date": local_date, "sunset_at": sunset.isoformat(timespec="minutes"),
+                "calculated_at": calculated_at, "next_24h_kwh": round(estimates[24], 2),
+                "next_48h_kwh": round(estimates[48], 2), "confidence": confidence,
+                "coverage_24h_percent": round(coverage[24] * 100), "coverage_48h_percent": round(coverage[48] * 100),
+                "method": "Open-Meteo hourly irradiance × configured PV capacity × learned performance ratio; integrated from local sunset"}
+    conn.execute(f"INSERT OR IGNORE INTO {SOLAR_HORIZON_FORECAST_TABLE}"
+                 "(local_date,calculated_at,sunset_at,next_24h_kwh,next_48h_kwh,confidence,forecast_json)"
+                 " VALUES(?,?,?,?,?,?,?)",
+                 (local_date, calculated_at, snapshot["sunset_at"], snapshot["next_24h_kwh"], snapshot["next_48h_kwh"],
+                  confidence, json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)))
+    row = conn.execute(f"SELECT forecast_json FROM {SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date=?", (local_date,)).fetchone()
+    try:
+        value = json.loads(row[0]) if row else snapshot
+        return value if isinstance(value, dict) else snapshot
+    except (TypeError, json.JSONDecodeError):
+        return snapshot
 
 
 def _merge_single_cloud_device_history(conn: sqlite3.Connection) -> None:
@@ -2849,6 +2989,8 @@ def build_summary(conn: sqlite3.Connection, history_hours: int = 24,
         dispatch_execution = json.loads(execution_row[0]) if execution_row else None
     except (TypeError, json.JSONDecodeError):
         dispatch_execution = None
+    solar_horizon_forecast = _solar_horizon_forecast_snapshot(
+        conn, weather, solar_expected_points, solar_day_forecast.get("confidence", "LOW_INDICATIVE"))
     return {"engine_state": "OWNER_GATED_DISPATCH" if config.get("automation", {}).get("enabled") else "READ_ONLY_ANALYTICS",
             "updated_at": latest_at or None,
             "trust": "LIVE_UNVERIFIED" if inverter or battery else "UNKNOWN",
@@ -2871,6 +3013,7 @@ def build_summary(conn: sqlite3.Connection, history_hours: int = 24,
                          "efficiency_factor": config.get("pv_system_efficiency", 0.85),
                          "adaptive_model": solar_model},
                          "solar_day": solar_day_forecast,
+                         "solar_horizon_daily": solar_horizon_forecast,
                          "load_power": load_forecast, "battery_soc": soc_forecast,
                          "weather_adjusted": bool(potential_points),
                          "notice": "O Gateway compara, uma vez por hora, a produção Deye medida com a radiação prevista para essa hora e guarda um fator de desempenho suavizado no SQLite. Esse fator ajusta previsões futuras; a linha de potencial meteorológico permanece separada. Consumo é extrapolação indicativa do histórico. Não controla equipamentos."},

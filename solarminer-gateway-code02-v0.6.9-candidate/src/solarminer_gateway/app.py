@@ -72,7 +72,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.277"
+PACKAGE_VERSION = "0.6.278"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -1640,6 +1640,9 @@ def _prune_historical_records(now_utc: datetime | None = None) -> dict[str, int]
             removed[table] = max(0, cursor.rowcount)
         cursor = conn.execute("DELETE FROM energy_solar_day_forecasts WHERE local_date<?", (cutoff_day,))
         removed["energy_solar_day_forecasts"] = max(0, cursor.rowcount)
+        energy_engine._ensure_solar_horizon_forecasts(conn)
+        cursor = conn.execute(f"DELETE FROM {energy_engine.SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date<?", (cutoff_day,))
+        removed[energy_engine.SOLAR_HORIZON_FORECAST_TABLE] = max(0, cursor.rowcount)
         cursor = conn.execute("DELETE FROM update_operations WHERE updated_at<?", (cutoff_epoch,))
         removed["update_operations"] = max(0, cursor.rowcount)
         for table in ("bootstrap_attempts", "password_device_attempts", "invite_attempts"):
@@ -1671,6 +1674,27 @@ async def _history_retention_loop() -> None:
         next_midnight = datetime.combine(local_now.date() + timedelta(days=1), datetime.min.time(),
                                           tzinfo=local_now.tzinfo)
         await asyncio.sleep(max(1.0, (next_midnight - local_now).total_seconds()))
+
+
+def _capture_solar_horizon_forecast_if_due() -> None:
+    """Persist the daily 24/48-hour PV forecast after the configured site's sunset."""
+    with db() as conn:
+        if not energy_engine.solar_horizon_snapshot_due(conn):
+            return
+        energy_engine.build_summary(conn)
+        conn.commit()
+
+
+async def _solar_horizon_forecast_loop() -> None:
+    """Check every five minutes so the sunset forecast is captured without an open PWA."""
+    while True:
+        try:
+            await asyncio.to_thread(_capture_solar_horizon_forecast_if_due)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("Daily solar horizon forecast capture failed (%s)", type(exc).__name__)
+        await asyncio.sleep(300)
 
 
 async def _energy_sampling_loop() -> None:
@@ -2540,6 +2564,7 @@ async def lifespan(_: FastAPI):
     tesla_presence = asyncio.create_task(_tesla_presence_loop(), name="solarminer-tesla-presence")
     smart_device_observer = asyncio.create_task(_smart_device_engine_loop(), name="solarminer-smart-device-engine")
     history_retention = asyncio.create_task(_history_retention_loop(), name="solarminer-history-retention")
+    solar_horizon_forecast = asyncio.create_task(_solar_horizon_forecast_loop(), name="solarminer-solar-horizon-forecast")
     try:
         yield
     finally:
@@ -2549,6 +2574,7 @@ async def lifespan(_: FastAPI):
         tesla_presence.cancel()
         smart_device_observer.cancel()
         history_retention.cancel()
+        solar_horizon_forecast.cancel()
         try:
             await sampler
         except asyncio.CancelledError:
@@ -2571,6 +2597,10 @@ async def lifespan(_: FastAPI):
             pass
         try:
             await history_retention
+        except asyncio.CancelledError:
+            pass
+        try:
+            await solar_horizon_forecast
         except asyncio.CancelledError:
             pass
 
