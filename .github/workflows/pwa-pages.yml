@@ -39,6 +39,7 @@ jobs:
           node --check gateway-auth.js
           node --check gateway-connection.js
           node --check service-worker.js
+          node --check startup-emblem.js
       - name: Test standalone PWA contracts
         working-directory: the-solar-miner-pwa-v0.5.7-candidate
         # Keep this validation tied to the Gateway-embedded Owner PWA release.
