@@ -3,7 +3,7 @@ import { DEMO_CONTROL_CONFIG, createDemoControlState, updateDemoControl, toggleD
 import { renderWorkspacePage, renderHomePreferenceLinks, renderHouseSearch, handleWorkspaceAction, handleWorkspaceChange, applyPreferences, getWorkspacePageLabel, workspace, getEditableEntity, saveEditableEntity, saveDemoWorkspace, hydrateWorkspacePhotos } from "./workspace-ui.js";
 import { renderAutomationsPage, renderSolarProductionPage, renderDemoAdminPanel, handleFeatureAction, saveAutomationForm, addDemoUser, saveDemoUserEdit, saveSolarWeather, demoFeatures } from "./features-v053.js";
 const PWA_INVITE_LANDING_URL = "https://solargualdimpais-bot.github.io/TheSolarMiner/";
-import { GatewayConnectionManager, CONNECTION_STATES, validateGatewayUrl, classifyEndpoint, inferHostedGatewayEndpoint, buildInviteLandingUrl, readInviteLandingHash, PRESENCE_API_STATUS, storeGatewayProbeDiagnostics, takeGatewayProbeDiagnostics, acknowledgeGatewayProbeDiagnostics } from "./gateway-connection.js";
+import { GatewayConnectionManager, CONNECTION_STATES, validateGatewayUrl, classifyEndpoint, inferHostedGatewayEndpoint, buildInviteLandingUrl, readInviteLandingHash, parseInviteQr, PRESENCE_API_STATUS, storeGatewayProbeDiagnostics, takeGatewayProbeDiagnostics, acknowledgeGatewayProbeDiagnostics } from "./gateway-connection.js";
 import { isHeicPhoto } from "./photo-format.js";
 import { addFavoriteId, normalizeFavoriteIds, reorderFavoriteIds } from "./favorite-list.js";
 import { homeCacheKey, readHomeDisplayCache, writeHomeDisplayCache } from "./home-startup-cache.js";
@@ -56,6 +56,7 @@ function openGatewayConnectionDialog(){
   try{dialog.showModal();}
   catch{dialog.setAttribute("open","");}
 }
+$("#startup-gateway-open")?.addEventListener("click",openGatewayConnectionDialog);
 async function submitPendingGatewayProbeDiagnostics() {
   if (!sessionInfo().authenticated || sessionInfo().user?.role !== "owner") return;
   const events = takeGatewayProbeDiagnostics();
@@ -294,12 +295,27 @@ async function runStartupSequence(){
   await new Promise(resolve=>window.setTimeout(resolve,320));
   let endpoint=gatewayHostedOrigin;
   try{endpoint=endpoint||localStorage.getItem("solarminer-gateway-endpoint-v1");}catch{}
-  if(location.hash.startsWith("#invite=")){finishStartupSplash("A preparar o primeiro acesso…","O convite será validado quando iniciares o registo");return;}
-  const candidates=startupGatewayCandidates(endpoint,!sessionInfo().authenticated);
-  let connectedEndpoint="",connection=null;
-  if(candidates.length){
+  let inviteEndpoints=[];
+  if(location.hash.startsWith("#invite=")){
+    try{const raw=readInviteLandingHash(location.hash),invite=parseInviteQr(raw);inviteEndpoints=invite.gatewayUrls||[invite.gatewayUrl];endpoint=endpoint||invite.gatewayUrl;}catch{}
+  }
+  let cachedHomeHydrated=false;
+  const waitForNextAttempt=()=>new Promise(resolve=>window.setTimeout(resolve,2500));
+  while(!splash.dataset.finished){
+    const authenticated=sessionInfo().authenticated;
+    try{endpoint=endpoint||localStorage.getItem("solarminer-gateway-endpoint-v1");}catch{}
+    const candidates=[...new Set([...inviteEndpoints,...startupGatewayCandidates(endpoint,!authenticated)])];
+    const configureButton=$("#startup-gateway-open");
+    if(configureButton)configureButton.hidden=false;
+    if(!candidates.length){
+      setStartupSplash("À espera de ligação ao Gateway…","Configura ou associa um Gateway; o ecrã mantém-se visível até a comunicação ser confirmada");
+      if(authenticated&&!cachedHomeHydrated){await hydrateHomeDisplayCache();cachedHomeHydrated=true;}
+      await waitForNextAttempt();
+      continue;
+    }
+    let connectedEndpoint="",connection=null;
     for(const [index,candidate] of candidates.entries()){
-      setStartupSplash("A testar comunicação com o Gateway…",index?"O endereço principal não respondeu; a verificar um endereço guardado":"A verificar o endpoint configurado");
+      setStartupSplash("A confirmar comunicação com o Gateway…",index?"O endereço anterior não respondeu; a verificar outro endereço guardado":"O ecrã inicial só fecha após uma resposta confirmada");
       try{
         connection=await gatewayManager.check(candidate);
         if(!connection.reachable&&["timeout","browser_network_error"].includes(connection.errorCode)){
@@ -309,28 +325,29 @@ async function runStartupSequence(){
       }catch{connection=null;}
       if(connection?.reachable){connectedEndpoint=candidate;break;}
     }
-  }
-  if(connectedEndpoint&&sessionInfo().authenticated){
-    setStartupSplash("A carregar os dados da instalação…","A consultar meteorologia, energia e leituras atuais no Gateway");
-    await hydrateHomeDisplayCache();
-    const loaded=await refreshGatewayReadings({startup:true});
-    if(loaded&&state.dataStatus==="LIVE"){
-      finishStartupSplash("Gateway e dados atuais confirmados","A Home foi atualizada com a resposta autenticada do Gateway");
-    }else if(loaded&&state.dataStatus==="STALE"){
-      finishStartupSplash("Gateway respondeu; dados desatualizados","A ligação está ativa, mas as leituras recebidas não são recentes");
-    }else if(loaded){
-      finishStartupSplash("Gateway respondeu; sem leituras válidas","A API respondeu, mas não confirmou medições atuais dos equipamentos");
+    if(connectedEndpoint){
+      endpoint=connectedEndpoint;
+      try{localStorage.setItem("solarminer-gateway-endpoint-v1",connectedEndpoint);}catch{}
+      if(sessionInfo().authenticated){
+        setStartupSplash("A carregar os dados da instalação…","A confirmar a sessão e a carregar meteorologia, energia e últimas leituras");
+        if(!cachedHomeHydrated){await hydrateHomeDisplayCache();cachedHomeHydrated=true;}
+        const loaded=await refreshGatewayReadings({startup:true});
+        if(loaded){
+          const detail=state.dataStatus==="LIVE"?"A Home recebeu leituras atuais do Gateway":state.dataStatus==="STALE"?"A comunicação foi confirmada; a Home mostra as últimas leituras disponíveis":"A comunicação foi confirmada; o Gateway ainda não tem medições válidas";
+          finishStartupSplash("Comunicação com o Gateway confirmada",detail);
+          if($("#startup-gateway-open"))$("#startup-gateway-open").hidden=true;
+          break;
+        }
+        setStartupSplash("Gateway respondeu; a confirmar os dados…",state.dataError||"A carga autenticada da Home falhou; vou tentar novamente");
+      }else{
+        finishStartupSplash("Comunicação com o Gateway confirmada","O Gateway respondeu; inicia sessão para carregar os dados da instalação");
+        if($("#startup-gateway-open"))$("#startup-gateway-open").hidden=true;
+        break;
+      }
     }else{
-      finishStartupSplash("Gateway acessível; falhou a carga da Home",state.dataError||"Uma ou mais consultas autenticadas não foram concluídas");
+      setStartupSplash("Ainda sem resposta do Gateway…","Vou repetir a verificação automaticamente; o ecrã inicial continua aberto");
     }
-  }else if(connectedEndpoint){
-    const isFallback=endpoint&&connectedEndpoint!==validateGatewayUrl(endpoint).origin;
-    finishStartupSplash("Gateway encontrado",isFallback?"Um endereço alternativo guardado respondeu; inicia sessão para carregar os dados":"Inicia sessão para consultar os dados reais da instalação");
-  }else if(candidates.length){
-    finishStartupSplash("Gateway indisponível neste momento","A verificação tentou os endereços guardados; podes voltar a tentar pela ligação ao Gateway");
-  }else{
-    finishStartupSplash("A aguardar ligação ao Gateway","Configura ou associa um Gateway para consultar os dados reais");
-    if(sessionInfo().authenticated){await hydrateHomeDisplayCache();}
+    await waitForNextAttempt();
   }
 }
 
@@ -5466,7 +5483,7 @@ hydrateWorkspacePhotos();
 void runStartupSequence();
 setInterval(() => {
   const lastRefresh=Date.parse(state.lastUpdated||"");
-  if (document.visibilityState === "visible" && !["mineradoras","gestao-excedentes"].includes(state.page) && sessionInfo().authenticated && !state.refreshing && (!Number.isFinite(lastRefresh) || Date.now()-lastRefresh>=10_000)) {
+  if (document.visibilityState === "visible" && $("#startup-splash")?.hidden !== false && !["mineradoras","gestao-excedentes"].includes(state.page) && sessionInfo().authenticated && !state.refreshing && (!Number.isFinite(lastRefresh) || Date.now()-lastRefresh>=10_000)) {
     refreshGatewayReadings();
   }
 }, 5_000);
