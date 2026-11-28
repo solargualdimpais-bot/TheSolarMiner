@@ -1,4 +1,4 @@
-const CACHE_NAME = "the-solar-miner-static-v0.5.206-startup-splash";
+const CACHE_NAME = "the-solar-miner-static-v0.5.207-startup-splash";
 const STATIC_ASSETS = [
   "./", "./index.html", "./styles.css", "./app.js", "./home-startup-cache.js", "./gateway-connection.js", "./qrcode-generator.js",
   "./gateway-auth.js", "./favorite-list.js", "./app-core.js", "./workspace-ui.js", "./demo-mode.js", "./photo-format.js",

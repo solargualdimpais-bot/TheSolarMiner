@@ -625,14 +625,14 @@ export async function updateGatewayUserStatus(userId, status, currentPassword) {
   if (typeof currentPassword !== "string" || !currentPassword) throw new Error("Introduz a palavra-passe atual do Owner.");
   return gatewayApi(`/api/v1/users/${encodeURIComponent(userId)}/status`, { method: "PATCH", body: { status, current_password: currentPassword } });
 }
-export async function readGatewayEnergy(historyHours = 24, historyUntil = null) {
+export async function readGatewayEnergy(historyHours = 24, historyUntil = null, { signal } = {}) {
   const params = new URLSearchParams({ history_hours: String(historyHours) });
   if (historyUntil) params.set("history_until", historyUntil);
   const isOwner = sessionInfo().user?.role === "owner";
   const [status, categories, equipment, engine, siteProfile, configuration] = await Promise.all([
-    gatewayApi("/api/v1/status"), gatewayApi("/api/v1/energy/categories"), gatewayApi("/api/v1/energy/equipment"),
-    gatewayApi(`/api/v1/energy/engine?${params.toString()}`), gatewayApi("/api/v1/site/profile"),
-    isOwner ? gatewayApi("/api/v1/energy/engine/config") : Promise.resolve(null)
+    gatewayApi("/api/v1/status",{signal}), gatewayApi("/api/v1/energy/categories",{signal}), gatewayApi("/api/v1/energy/equipment",{signal}),
+    gatewayApi(`/api/v1/energy/engine?${params.toString()}`,{signal}), gatewayApi("/api/v1/site/profile",{signal}),
+    isOwner ? gatewayApi("/api/v1/energy/engine/config",{signal}) : Promise.resolve(null)
   ]);
   const liveReadings = engine?.latest_readings || {};
   const liveEquipment = (equipment.equipment || []).map(item => {

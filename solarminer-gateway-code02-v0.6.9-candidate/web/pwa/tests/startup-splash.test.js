@@ -11,7 +11,13 @@ test('startup splash welcomes the signed-in user and reports the actual Gateway 
   assert.match(html, /id="startup-welcome"/);
   assert.match(html, /class="startup-emblem-sun"/);
   assert.match(html, /class="startup-emblem-logo"/);
-  assert.match(html, /M27 64a23 23 0 0 1 46 0Z/);
+  assert.match(html, /startup-emblem-core/);
+  assert.match(html, /radialGradient id="startup-sun-volume"/);
+  assert.match(html, /<circle cx="50" cy="49" r="44" fill="url\(#startup-sun-volume\)"\/>/);
+  assert.match(html, /startup-sun-limb/);
+  assert.match(html, /startup-sun-shadow/);
+  assert.doesNotMatch(html, /M50 16v10/);
+  assert.match(css, /\.startup-emblem-core\{[^}]*border-radius:50%/);
   assert.match(html, /id="startup-step"/);
   assert.match(app, /startupGatewayCandidates\(endpoint,!sessionInfo\(\)\.authenticated\)/);
   assert.match(app, /browser_network_error/);
@@ -20,6 +26,12 @@ test('startup splash welcomes the signed-in user and reports the actual Gateway 
   assert.match(app, /Bem-vindo, \$\{username\}/);
   assert.match(app, /A testar comunicação com o Gateway/);
   assert.match(app, /await gatewayManager\.check\(candidate\)/);
+  assert.match(app, /await refreshGatewayReadings\(\{startup:true\}\)/);
+  assert.match(app, /startupTimer=startup\?window\.setTimeout\(\(\)=>startupController\.abort\(\),12000\):0/);
+  assert.match(app, /A consultar meteorologia, energia e leituras atuais no Gateway/);
+  assert.match(app, /Gateway respondeu; sem leituras válidas/);
+  assert.match(app, /if \(!measured\.length\) return "UNKNOWN"/);
+  assert.match(app, /state\.dataStatus = state\.lastUpdated \? "STALE" : "UNAVAILABLE"/);
   assert.match(app, /STARTUP_SPLASH_MIN_VISIBLE_MS=3000/);
   assert.match(app, /STARTUP_SPLASH_MIN_VISIBLE_MS-\(performance\.now\(\)-startupSplashStartedAt\)/);
   assert.match(app, /Gateway encontrado/);

@@ -296,8 +296,8 @@ async function runStartupSequence(){
   try{endpoint=endpoint||localStorage.getItem("solarminer-gateway-endpoint-v1");}catch{}
   if(location.hash.startsWith("#invite=")){finishStartupSplash("A preparar o primeiro acesso…","O convite será validado quando iniciares o registo");return;}
   const candidates=startupGatewayCandidates(endpoint,!sessionInfo().authenticated);
+  let connectedEndpoint="",connection=null;
   if(candidates.length){
-    let connection=null,connectedEndpoint="";
     for(const [index,candidate] of candidates.entries()){
       setStartupSplash("A testar comunicação com o Gateway…",index?"O endereço principal não respondeu; a verificar um endereço guardado":"A verificar o endpoint configurado");
       try{
@@ -309,12 +309,29 @@ async function runStartupSequence(){
       }catch{connection=null;}
       if(connection?.reachable){connectedEndpoint=candidate;break;}
     }
-    if(connectedEndpoint){
-      const isFallback=endpoint&&connectedEndpoint!==validateGatewayUrl(endpoint).origin;
-      finishStartupSplash("Gateway encontrado",isFallback?"Um endereço alternativo guardado respondeu; confirma a ligação ao abrir o Gateway":"A preparar os dados da tua instalação");
-    }else finishStartupSplash("Gateway indisponível neste momento","A verificação tentou os endereços guardados; podes voltar a tentar pela ligação ao Gateway");
-  }else finishStartupSplash("A aguardar ligação ao Gateway","Configura ou associa um Gateway para consultar os dados reais");
-  if(sessionInfo().authenticated){void hydrateHomeDisplayCache();void refreshGatewayReadings();}
+  }
+  if(connectedEndpoint&&sessionInfo().authenticated){
+    setStartupSplash("A carregar os dados da instalação…","A consultar meteorologia, energia e leituras atuais no Gateway");
+    await hydrateHomeDisplayCache();
+    const loaded=await refreshGatewayReadings({startup:true});
+    if(loaded&&state.dataStatus==="LIVE"){
+      finishStartupSplash("Gateway e dados atuais confirmados","A Home foi atualizada com a resposta autenticada do Gateway");
+    }else if(loaded&&state.dataStatus==="STALE"){
+      finishStartupSplash("Gateway respondeu; dados desatualizados","A ligação está ativa, mas as leituras recebidas não são recentes");
+    }else if(loaded){
+      finishStartupSplash("Gateway respondeu; sem leituras válidas","A API respondeu, mas não confirmou medições atuais dos equipamentos");
+    }else{
+      finishStartupSplash("Gateway acessível; falhou a carga da Home",state.dataError||"Uma ou mais consultas autenticadas não foram concluídas");
+    }
+  }else if(connectedEndpoint){
+    const isFallback=endpoint&&connectedEndpoint!==validateGatewayUrl(endpoint).origin;
+    finishStartupSplash("Gateway encontrado",isFallback?"Um endereço alternativo guardado respondeu; inicia sessão para carregar os dados":"Inicia sessão para consultar os dados reais da instalação");
+  }else if(candidates.length){
+    finishStartupSplash("Gateway indisponível neste momento","A verificação tentou os endereços guardados; podes voltar a tentar pela ligação ao Gateway");
+  }else{
+    finishStartupSplash("A aguardar ligação ao Gateway","Configura ou associa um Gateway para consultar os dados reais");
+    if(sessionInfo().authenticated){await hydrateHomeDisplayCache();}
+  }
 }
 
 const gatewayManager = new GatewayConnectionManager({ onState: updateGatewayStatus });
@@ -477,19 +494,21 @@ function updateVisibleShellyCard(deviceId){
   const powerSummary=details?.querySelector("[data-shelly-power-summary]");if(powerSummary){const dimmer=components.find(item=>["light","rgb","rgbw","cct","color"].includes(item.component)),value=shellyComponentPower(device,dimmer);powerSummary.textContent=value!==null?`${value.toLocaleString("pt-PT")} W`:"Sem leitura";}
   const metricsNode=card?.querySelector("[data-shelly-card-metrics]");if(metricsNode){const status=primary?.status||{},pairs=[["Tensão",status.voltage,"V"],["Corrente",status.current,"A"],["Potência",shellyComponentPower(device,primary),"W"]],text=pairs.filter(([,value])=>value!==null&&value!==undefined&&Number.isFinite(Number(value))).map(([label,value,unit])=>`${label} ${new Intl.NumberFormat("pt-PT",{maximumFractionDigits:2}).format(Number(value))} ${unit}`);metricsNode.textContent=text.length?text.join(" · "):device.stale?"Última medição válida":"Sem medição";}
 }
-async function refreshGatewayReadings() {
+async function refreshGatewayReadings({startup=false}={}) {
   if (!sessionInfo().authenticated || state.refreshing) return false;
   state.refreshing = true;
+  const startupController=startup?new AbortController():null;
+  const startupTimer=startup?window.setTimeout(()=>startupController.abort(),12000):0;
   $("#refresh-button").disabled = true;
   try {
-    const result = await readGatewayEnergy();
+    const result = await readGatewayEnergy(24,null,{signal:startupController?.signal});
     state.equipment = normalizeGatewayEquipment(result.equipment);
     state.energyEngine = result.engine || null;
     state.siteProfile = result.siteProfile || null;
     if (result.siteProfile) {
       state.propertyName = result.siteProfile.name || "Solar Energy";
     }
-    if (sessionInfo().user?.role === "owner") {
+    if (sessionInfo().user?.role === "owner" && !startup) {
       try {
         const hardware = await readGatewayHardwareIntegrationConfig(); state.tuyaDevices = normalizeTuyaInventory(hardware.tuya?.devices);
         state.tuyaReadings = mergeTuyaReadings(tuyaReadingsFromConfig(state.tuyaDevices));
@@ -516,6 +535,7 @@ async function refreshGatewayReadings() {
     renderAfterLiveRefresh();
     return false;
   } finally {
+    if(startupTimer)window.clearTimeout(startupTimer);
     state.refreshing = false;
     $("#refresh-button").disabled = false;
   }

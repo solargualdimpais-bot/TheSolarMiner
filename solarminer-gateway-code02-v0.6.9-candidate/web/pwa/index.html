@@ -20,9 +20,35 @@
       <p id="startup-welcome" class="startup-welcome">Bem-vindo ao Solar Miner</p>
       <div class="startup-sun" aria-hidden="true">
         <span class="startup-emblem">
+          <span class="startup-emblem-core" aria-hidden="true"></span>
           <svg class="startup-emblem-sun" viewBox="0 0 100 100" focusable="false">
-            <path d="M27 64a23 23 0 0 1 46 0Z" fill="currentColor"/>
-            <path d="M21 68h58M50 16v10M25 31l8 9M75 31l-8 9M16 52h9M75 52h9" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round"/>
+            <defs>
+              <radialGradient id="startup-sun-volume" cx="34%" cy="27%" r="74%">
+                <stop offset="0" stop-color="#fff9dc"/>
+                <stop offset=".13" stop-color="#fff0b1"/>
+                <stop offset=".32" stop-color="#ffd95e"/>
+                <stop offset=".58" stop-color="#f6a32e"/>
+                <stop offset=".8" stop-color="#d75d20"/>
+                <stop offset="1" stop-color="#63200f"/>
+              </radialGradient>
+              <radialGradient id="startup-sun-limb" cx="50%" cy="50%" r="50%">
+                <stop offset=".84" stop-color="#ffdd79" stop-opacity="0"/>
+                <stop offset=".94" stop-color="#ffb53c" stop-opacity=".38"/>
+                <stop offset="1" stop-color="#fff1be" stop-opacity=".95"/>
+              </radialGradient>
+              <linearGradient id="startup-sun-shadow" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#fff" stop-opacity=".32"/>
+                <stop offset=".43" stop-color="#fff" stop-opacity=".02"/>
+                <stop offset="1" stop-color="#220900" stop-opacity=".56"/>
+              </linearGradient>
+            </defs>
+            <circle cx="50" cy="50" r="45" fill="#67230f"/>
+            <circle cx="50" cy="49" r="44" fill="url(#startup-sun-volume)"/>
+            <circle cx="50" cy="49" r="44" fill="url(#startup-sun-shadow)"/>
+            <circle cx="50" cy="49" r="44" fill="url(#startup-sun-limb)"/>
+            <ellipse cx="36" cy="28" rx="11" ry="5.5" transform="rotate(-34 36 28)" fill="#fff8dc" fill-opacity=".75"/>
+            <ellipse cx="36" cy="28" rx="17" ry="9" transform="rotate(-34 36 28)" fill="#fff0ad" fill-opacity=".12"/>
+            <path d="M20 58c9 7 18 9 27 7" fill="none" stroke="#ffcc59" stroke-opacity=".22" stroke-width="2"/>
           </svg>
           <svg class="startup-emblem-logo" viewBox="0 0 100 100" focusable="false">
             <circle cx="50" cy="50" r="47" fill="currentColor"/>

@@ -10,7 +10,7 @@ const read = (base, file) => readFileSync(resolve(base, file), "utf8");
 test("Owner PWA uses Gateway readings and keeps equipment associations available", () => {
   const auth = read(root, "gateway-auth.js");
   const app = read(root, "app.js");
-  assert.match(auth, /readGatewayEnergy\(historyHours = 24, historyUntil = null\)/);
+  assert.match(auth, /readGatewayEnergy\(historyHours = 24, historyUntil = null, \{ signal \} = \{\}\)/);
   assert.match(auth, /history_hours: String\(historyHours\)/);
   assert.match(auth, /params\.set\("history_until", historyUntil\)/);
   assert.match(auth, /\/api\/v1\/energy\/engine\/config/);
