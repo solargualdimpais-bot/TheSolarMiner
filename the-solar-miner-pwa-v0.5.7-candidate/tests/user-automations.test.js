@@ -35,11 +35,11 @@ test("local engine rejects stale Tuya inputs and dispatches explicit, bounded ac
   assert.match(engine, /five-latency deadline/);
   assert.match(backend, /"measurement_validity_policy": "five_times_device_latency"/);
   assert.match(engine, /MAX_RULES = 100/);
-  assert.match(engine, /not 1 <= len\(actions\) <= 8/);
+  assert.match(engine, /not 1 <= len\(actions\) <= MAX_ACTIONS/);
   assert.match(backend, /_user_automation_loop\(\)/);
-  assert.match(backend, /asyncio\.sleep\(5\)/);
+  assert.match(backend, /asyncio\.sleep\(1\)/);
   assert.match(backend, /pending_action_payload/);
-  assert.match(backend, /attempts >= 12/);
+  assert.match(backend, /retry_after/);
   assert.match(backend, /control_tuya_switch\(config, action\["device_id"\], action\["on"\]/);
   assert.match(backend, /control_switch\(host, int\(device\.get\("generation"\) or 0\)/);
 });
@@ -88,7 +88,7 @@ test("Tuya automation condition preview supports operators, range input, multipl
   assert.match(app, /Quando qualquer condição for cumprida/);
   assert.match(app, /data-automation-mode="all"/);
   assert.match(app, /data-automation-mode="any"/);
-  assert.match(app, /data-automation-edit-condition=/);
+  assert.match(app, /data-automation-remove-condition=/);
   assert.match(app, /"status-next"/);
   assert.match(app, /data-preview-range-value/);
   assert.match(app, /automation-condition-section/);
@@ -116,10 +116,10 @@ test("status-device selector filters favorites, configured divisions, then all d
 });
 
 test("static cache is versioned for the current Owner admin release", () => {
-  assert.match(worker, /the-solar-miner-static-v0\.5\.216-solar-forecast-recovery/);
+  assert.match(worker, /the-solar-miner-static-v0\.5\.217-automation-rules-sequences/);
 });
 
-test("Agenda trigger opens navigable time, sunrise, sunset, location, and repeat previews", () => {
+test("Agenda trigger opens navigable time, sunrise, sunset, and repeat controls without a city selector", () => {
   assert.match(app, /id:"schedule",title:"AGENDA",icon:"◷",ready:true/);
   assert.match(app, /if\(view==="schedule-type"\)/);
   assert.match(app, /schedule-select:fixed/);
@@ -127,8 +127,8 @@ test("Agenda trigger opens navigable time, sunrise, sunset, location, and repeat
   assert.match(app, /schedule-select:sunset/);
   assert.match(app, /if\(view==="schedule-config"\)/);
   assert.match(app, /schedule-repeat/);
-  assert.match(app, /schedule-offset:/);
+  assert.match(app, /data-automation-offset-hours/);
   assert.match(app, /schedule-repeat-select:/);
-  assert.match(app, /userAutomationMenuView=trigger==="status"\?"status-device":trigger==="schedule"\?"schedule-type":"tap"/);
+  assert.match(app, /userAutomationMenuView=trigger==="status"\?"status-device":trigger==="schedule"\?"schedule-type":trigger==="weather"\?"condition-add":"tap"/);
   assert.match(app, /automation-prototype-save" disabled/);
 });
