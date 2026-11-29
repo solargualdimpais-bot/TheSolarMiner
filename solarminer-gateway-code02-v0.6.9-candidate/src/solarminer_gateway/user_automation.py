@@ -7,20 +7,21 @@ import re
 import sqlite3
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 MAX_RULES = 100
 MAX_HISTORY = 1000
 MAX_NAME = 100
 MAX_FOR_SECONDS = 86400
+MAX_ACTIONS = 256
 OPERATORS = {"eq", "ne", "gt", "gte", "lt", "lte"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS user_automation_rules(
  id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
  trigger_json TEXT NOT NULL, action_json TEXT NOT NULL, runtime_json TEXT NOT NULL DEFAULT '{}',
- created_by TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+ created_by TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, logic_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS user_automation_runs(
  id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id TEXT NOT NULL, rule_name TEXT NOT NULL,
@@ -33,6 +34,9 @@ CREATE INDEX IF NOT EXISTS idx_user_automation_runs_time ON user_automation_runs
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(user_automation_rules)")}
+    if "logic_json" not in columns:
+        conn.execute("ALTER TABLE user_automation_rules ADD COLUMN logic_json TEXT NOT NULL DEFAULT '{}'")
 
 
 def _finite_number(value: Any) -> bool:
@@ -40,7 +44,7 @@ def _finite_number(value: Any) -> bool:
 
 
 def validate_rule(payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict) or set(payload) - {"name", "trigger", "action", "actions", "enabled"}:
+    if not isinstance(payload, dict) or set(payload) - {"name", "trigger", "triggers", "trigger_mode", "conditions", "condition_mode", "validity", "action", "actions", "enabled"}:
         raise ValueError("automation_payload_invalid")
     name = payload.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_NAME:
@@ -49,7 +53,7 @@ def validate_rule(payload: Any) -> dict[str, Any]:
     actions = payload.get("actions")
     if actions is None and isinstance(payload.get("action"), dict):
         actions = [payload["action"]]
-    if not isinstance(trigger, dict) or not isinstance(actions, list) or not 1 <= len(actions) <= 8:
+    if not isinstance(trigger, dict) or not isinstance(actions, list) or not 1 <= len(actions) <= MAX_ACTIONS:
         raise ValueError("automation_trigger_or_action_invalid")
     kind = trigger.get("type")
     if kind == "tuya_state":
@@ -72,12 +76,25 @@ def validate_rule(payload: Any) -> dict[str, Any]:
         trigger = {"type": kind, "device_id": trigger["device_id"], "code": trigger["code"],
                    "operator": trigger["operator"], "value": value, "for_seconds": duration}
     elif kind == "schedule":
-        if set(trigger) - {"type", "at", "weekdays"} or not isinstance(trigger.get("at"), str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", trigger["at"]):
+        allowed_schedule = {"type", "event", "at", "offset_minutes", "weekdays", "repeat"}
+        event = trigger.get("event", "fixed")
+        if set(trigger) - allowed_schedule or event not in {"fixed", "sunrise", "sunset"}:
             raise ValueError("automation_schedule_invalid")
+        if event == "fixed" and (not isinstance(trigger.get("at"), str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", trigger["at"])):
+            raise ValueError("automation_schedule_invalid")
+        offset = trigger.get("offset_minutes", 0)
+        if isinstance(offset, bool) or not isinstance(offset, int) or not -1439 <= offset <= 1439:
+            raise ValueError("automation_schedule_offset_invalid")
         days = trigger.get("weekdays", list(range(7)))
         if not isinstance(days, list) or not days or len(days) > 7 or any(isinstance(day, bool) or not isinstance(day, int) or day not in range(7) for day in days):
             raise ValueError("automation_schedule_weekdays_invalid")
-        trigger = {"type": kind, "at": trigger["at"], "weekdays": sorted(set(days))}
+        repeat = trigger.get("repeat", "custom")
+        if repeat not in {"once", "daily", "weekdays", "custom"}:
+            raise ValueError("automation_schedule_repeat_invalid")
+        trigger = {"type": kind, "event": event, "weekdays": sorted(set(days)), "offset_minutes": offset, "repeat": repeat}
+        if event == "fixed": trigger["at"] = trigger["at"]
+    elif kind == "weather_state":
+        trigger = _validate_condition(trigger)
     else:
         raise ValueError("automation_trigger_type_unsupported")
 
@@ -85,6 +102,21 @@ def validate_rule(payload: Any) -> dict[str, Any]:
     for action in actions:
         if not isinstance(action, dict):
             raise ValueError("automation_action_invalid")
+        if action.get("type") == "delay":
+            seconds = action.get("seconds")
+            if set(action) != {"type", "seconds"} or isinstance(seconds, bool) or not isinstance(seconds, int) or not 1 <= seconds <= 86400:
+                raise ValueError("automation_delay_invalid")
+            normalized_actions.append({"type": "delay", "seconds": seconds})
+            continue
+        if action.get("type") == "automation":
+            automation_id = action.get("automation_id")
+            if (set(action) != {"type", "automation_id", "enabled"} or
+                    not isinstance(automation_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", automation_id) or
+                    not isinstance(action.get("enabled"), bool)):
+                raise ValueError("automation_rule_action_invalid")
+            normalized_actions.append({"type": "automation", "automation_id": automation_id,
+                                       "enabled": action["enabled"]})
+            continue
         target_kind = action.get("target_type")
         operation = action.get("operation")
         if target_kind == "tuya" and operation == "switch":
@@ -108,9 +140,47 @@ def validate_rule(payload: Any) -> dict[str, Any]:
         else:
             raise ValueError("automation_action_unsupported")
         normalized_actions.append(dict(action))
+    triggers = payload.get("triggers", [trigger, *payload.get("conditions", [])] if isinstance(payload.get("conditions", []), list) else [trigger])
+    if not isinstance(triggers, list) or not triggers or len(triggers) > 32:
+        raise ValueError("automation_triggers_invalid")
+    # Revalidate each trigger using the same strict rules while retaining the legacy field.
+    normalized_triggers = []
+    for candidate in triggers:
+        if not isinstance(candidate, dict): raise ValueError("automation_triggers_invalid")
+        if candidate == trigger: normalized_triggers.append(trigger); continue
+        normalized_triggers.append(_validate_trigger(candidate))
+    trigger_mode = payload.get("trigger_mode", "any")
+    if trigger_mode not in {"all", "any"}: raise ValueError("automation_trigger_mode_invalid")
+    conditions = payload.get("conditions", [])
+    if not isinstance(conditions, list) or len(conditions) > 32:
+        raise ValueError("automation_conditions_invalid")
+    normalized_conditions = [_validate_condition(item) for item in conditions]
+    condition_mode = payload.get("condition_mode", "all")
+    if condition_mode not in {"all", "any"}: raise ValueError("automation_condition_mode_invalid")
+    validity = payload.get("validity", {"window": "all_day", "conditions": [], "condition_mode": "all"})
+    if not isinstance(validity, dict) or set(validity) - {"window", "start", "end", "conditions", "condition_mode"}:
+        raise ValueError("automation_validity_invalid")
+    window = validity.get("window", "all_day")
+    if window not in {"all_day", "day", "night", "custom"}:
+        raise ValueError("automation_validity_window_invalid")
+    start, end = validity.get("start"), validity.get("end")
+    if window == "custom" and any(not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) for value in (start, end)):
+        raise ValueError("automation_validity_custom_invalid")
+    validity_conditions = validity.get("conditions", [])
+    if not isinstance(validity_conditions, list) or len(validity_conditions) > 32:
+        raise ValueError("automation_validity_conditions_invalid")
+    validity_mode = validity.get("condition_mode", "all")
+    if validity_mode not in {"all", "any"}: raise ValueError("automation_validity_mode_invalid")
+    validity = {"window": window, "conditions": [_validate_condition(item) for item in validity_conditions],
+                "condition_mode": validity_mode}
+    if window == "custom": validity.update({"start": start, "end": end})
     if not isinstance(payload.get("enabled", False), bool):
         raise ValueError("automation_enabled_invalid")
-    return {"name": name.strip(), "trigger": trigger, "actions": normalized_actions, "action": normalized_actions[0], "enabled": bool(payload.get("enabled", False))}
+    return {"name": name.strip(), "trigger": trigger, "triggers": normalized_triggers,
+            "trigger_mode": trigger_mode, "conditions": normalized_conditions,
+            "condition_mode": condition_mode, "validity": validity, "actions": normalized_actions,
+            "action": next((item for item in normalized_actions if item.get("type") != "delay"), normalized_actions[0]),
+            "enabled": bool(payload.get("enabled", False))}
 
 
 def _operator(actual: Any, operator: str, expected: Any) -> bool:
@@ -128,9 +198,125 @@ def _operator(actual: Any, operator: str, expected: Any) -> bool:
             "lt": actual < expected, "lte": actual <= expected}[operator]
 
 
+def _validate_trigger(trigger: Any) -> dict[str, Any]:
+    if not isinstance(trigger, dict):
+        raise ValueError("automation_trigger_invalid")
+    kind = trigger.get("type")
+    if kind == "schedule":
+        event = trigger.get("event", "fixed")
+        if set(trigger) - {"type", "event", "at", "offset_minutes", "weekdays", "repeat"} or event not in {"fixed", "sunrise", "sunset"}:
+            raise ValueError("automation_schedule_invalid")
+        if event == "fixed" and (not isinstance(trigger.get("at"), str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", trigger["at"])):
+            raise ValueError("automation_schedule_invalid")
+        offset = trigger.get("offset_minutes", 0)
+        if isinstance(offset, bool) or not isinstance(offset, int) or not -1439 <= offset <= 1439:
+            raise ValueError("automation_schedule_offset_invalid")
+        days = trigger.get("weekdays", list(range(7)))
+        if not isinstance(days, list) or not days or len(days) > 7 or any(isinstance(day, bool) or not isinstance(day, int) or day not in range(7) for day in days):
+            raise ValueError("automation_schedule_weekdays_invalid")
+        repeat = trigger.get("repeat", "custom")
+        if repeat not in {"once", "daily", "weekdays", "custom"}:
+            raise ValueError("automation_schedule_repeat_invalid")
+        result = {"type": "schedule", "event": event, "offset_minutes": offset, "weekdays": sorted(set(days)), "repeat": repeat}
+        if event == "fixed": result["at"] = trigger["at"]
+        return result
+    if kind == "tuya_state":
+        allowed = {"type", "device_id", "code", "operator", "value", "for_seconds"}
+        if set(trigger) - allowed or not isinstance(trigger.get("device_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", trigger["device_id"]):
+            raise ValueError("automation_trigger_device_invalid")
+        if not isinstance(trigger.get("code"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", trigger["code"]):
+            raise ValueError("automation_trigger_code_invalid")
+        if trigger.get("operator") not in OPERATORS: raise ValueError("automation_trigger_operator_invalid")
+        value, duration = trigger.get("value"), trigger.get("for_seconds", 0)
+        if isinstance(value, (dict, list)) or value is None or (isinstance(value, str) and len(value) > 128) or (isinstance(value, (int, float)) and not isinstance(value, bool) and not math.isfinite(float(value))):
+            raise ValueError("automation_trigger_value_invalid")
+        if trigger["operator"] not in {"eq", "ne"} and not _finite_number(value): raise ValueError("automation_trigger_number_required")
+        if isinstance(duration, bool) or not isinstance(duration, int) or not 0 <= duration <= MAX_FOR_SECONDS: raise ValueError("automation_trigger_duration_invalid")
+        return {"type": kind, "device_id": trigger["device_id"], "code": trigger["code"], "operator": trigger["operator"], "value": value, "for_seconds": duration}
+    if kind == "weather_state":
+        return _validate_condition(trigger)
+    raise ValueError("automation_trigger_type_unsupported")
+
+
+def _validate_condition(condition: Any) -> dict[str, Any]:
+    if not isinstance(condition, dict): raise ValueError("automation_condition_invalid")
+    if condition.get("type") == "tuya_state":
+        return _validate_trigger(condition)
+    if condition.get("type") == "weather_state":
+        if set(condition) != {"type", "field", "operator", "value"} or condition.get("field") not in {"temperature_c", "apparent_temperature_c", "relative_humidity_percent", "cloud_cover_percent", "wind_speed_kmh", "weather_code"} or condition.get("operator") not in OPERATORS:
+            raise ValueError("automation_weather_condition_invalid")
+        value = condition.get("value")
+        if not _finite_number(value): raise ValueError("automation_weather_condition_invalid")
+        return {"type": "weather_state", "field": condition["field"], "operator": condition["operator"], "value": float(value)}
+    raise ValueError("automation_condition_type_unsupported")
+
+
+def evaluate_condition(condition: dict[str, Any], telemetry: dict[str, Any], now: datetime) -> bool:
+    if condition.get("type") == "tuya_state":
+        return evaluate_trigger(condition, telemetry, now)[0]
+    if condition.get("type") == "weather_state":
+        weather = telemetry.get("__weather__")
+        if not isinstance(weather, dict): return False
+        observed_at = weather.get("observed_at")
+        try:
+            stamp = datetime.fromisoformat(str(observed_at).replace("Z", "+00:00"))
+            if stamp.tzinfo is None: stamp = stamp.astimezone()
+            if (datetime.now().astimezone() - stamp.astimezone()).total_seconds() > 3 * 3600: return False
+        except (TypeError, ValueError, OverflowError): return False
+        return _operator(weather.get(condition.get("field")), condition.get("operator", "eq"), condition.get("value"))
+    return False
+
+
+def _window_valid(validity: dict[str, Any], telemetry: dict[str, Any], now: datetime) -> bool:
+    window = validity.get("window", "all_day")
+    if window == "all_day": return True
+    minute = now.hour * 60 + now.minute
+    if window in {"day", "night"}:
+        daily = telemetry.get("__solar__")
+        if not isinstance(daily, dict): return False
+        try:
+            rise = datetime.fromisoformat(str(daily.get("sunrise")).replace("Z", "+00:00")).astimezone(now.tzinfo)
+            setting = datetime.fromisoformat(str(daily.get("sunset")).replace("Z", "+00:00")).astimezone(now.tzinfo)
+        except (TypeError, ValueError, OverflowError): return False
+        is_day = rise <= now < setting
+        return is_day if window == "day" else not is_day
+    if window == "custom":
+        start, end = validity.get("start"), validity.get("end")
+        if not start or not end: return False
+        start_min = int(start[:2]) * 60 + int(start[3:])
+        end_min = int(end[:2]) * 60 + int(end[3:])
+        return start_min <= minute < end_min if start_min <= end_min else minute >= start_min or minute < end_min
+    return False
+
+
+def evaluate_group(conditions: list[dict[str, Any]], mode: str, telemetry: dict[str, Any], now: datetime) -> bool:
+    if not conditions: return True
+    results = [evaluate_condition(item, telemetry, now) for item in conditions]
+    return any(results) if mode == "any" else all(results)
+
+
+def evaluate_validity(validity: dict[str, Any], telemetry: dict[str, Any], now: datetime) -> bool:
+    return _window_valid(validity, telemetry, now) and evaluate_group(
+        validity.get("conditions", []), validity.get("condition_mode", "all"), telemetry, now)
+
+
 def evaluate_trigger(trigger: dict[str, Any], telemetry: dict[str, Any], now: datetime) -> tuple[bool, str]:
+    if trigger.get("type") == "weather_state":
+        matched = evaluate_condition(trigger, telemetry, now)
+        return matched, "Condição meteorológica verdadeira" if matched else "Condição meteorológica não confirmada"
     if trigger["type"] == "schedule":
-        ready = now.strftime("%H:%M") == trigger["at"] and now.weekday() in trigger["weekdays"]
+        event = trigger.get("event", "fixed")
+        if event == "fixed":
+            target = now.replace(hour=int(trigger["at"][:2]), minute=int(trigger["at"][3:]), second=0, microsecond=0)
+        else:
+            solar = telemetry.get("__solar__")
+            try:
+                raw = solar.get(event) if isinstance(solar, dict) else None
+                target = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(now.tzinfo)
+                target = target.replace(second=0, microsecond=0) + timedelta(minutes=int(trigger.get("offset_minutes", 0)))
+            except (TypeError, ValueError, OverflowError, AttributeError):
+                return False, "Horário solar indisponível"
+        ready = now.strftime("%H:%M") == target.strftime("%H:%M") and now.weekday() in trigger["weekdays"]
         return ready, "Agendado" if ready else "Fora do horário configurado"
     item = telemetry.get(trigger["device_id"])
     if (not isinstance(item, dict) or item.get("connection_state") != "local_responded"
@@ -168,8 +354,13 @@ def list_rules(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     result = []
     for row in conn.execute("SELECT * FROM user_automation_rules ORDER BY created_at DESC"):
         runtime = _json(row["runtime_json"])
+        logic = _json(row["logic_json"]) if "logic_json" in row.keys() else {}
+        trigger = _json(row["trigger_json"])
         result.append({"id": row["id"], "name": row["name"], "enabled": bool(row["enabled"]),
-                       "trigger": _json(row["trigger_json"]), "actions": _json(row["action_json"]),
+                       "trigger": trigger, "triggers": logic.get("triggers", [trigger]),
+                       "trigger_mode": logic.get("trigger_mode", "any"),
+                       "validity": logic.get("validity", {"window": "all_day", "conditions": [], "condition_mode": "all"}),
+                       "actions": _json(row["action_json"]),
                        "last_outcome": runtime.get("last_outcome"), "last_reason": runtime.get("last_reason"),
                        "last_run_at": runtime.get("last_run_at"), "updated_at": row["updated_at"]})
     return result

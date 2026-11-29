@@ -109,7 +109,7 @@ test("new PWA static cache version is changed and USB limitations are documented
   assert.match(serviceWorker, /the-solar-miner-static-v0\.5\.216-solar-forecast-recovery/);
   assert.match(serviceWorker, /\.\/favorite-list\.js/);
   assert.match(manifest, /v0\.5\.216/);
-  assert.equal(packageJson.version, "0.5.216");
+  assert.equal(packageJson.version, "0.5.217");
   assert.doesNotMatch(html, /gateway-update-refresh|Atualizar estado/);
   assert.doesNotMatch(app, /gateway-update-refresh/);
   const docs = read("OWNER_USB_AND_ACCESS.md");

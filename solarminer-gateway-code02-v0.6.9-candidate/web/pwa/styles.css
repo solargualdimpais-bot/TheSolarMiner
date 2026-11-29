@@ -769,3 +769,5 @@ html[data-font="small"]{--font-ui-scale:.9;}html[data-font="normal"]{--font-ui-s
 .battery-bank-detail{padding-top:8px}
 
 .startup-gateway-open{margin-top:8px;animation:startup-rise .7s both}
+
+.automation-solar-offset{display:grid;gap:15px}.automation-offset-direction{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:4px;border:1px solid var(--line);border-radius:12px;background:#10100f}.automation-offset-direction button{min-height:44px;border:1px solid transparent;border-radius:9px;background:transparent;color:var(--muted);font-weight:700}.automation-offset-direction button.selected{border-color:#65583d;background:#302b20;color:var(--gold)}.automation-offset-selectors{display:grid;grid-template-columns:minmax(0,1fr) 16px minmax(0,1fr);gap:8px;align-items:end}.automation-offset-separator{padding-bottom:12px;text-align:center;color:var(--gold);font-weight:700}

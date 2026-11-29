@@ -1,0 +1,31 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const pwa = readFileSync(new URL("../app.js", import.meta.url), "utf8");
+const engine = readFileSync(new URL("../../../src/solarminer_gateway/app.py", import.meta.url), "utf8");
+const schema = readFileSync(new URL("../../../src/solarminer_gateway/user_automation.py", import.meta.url), "utf8");
+
+test("automation builder exposes condition logic and all four validity windows", () => {
+  for (const text of ["Quando todas as condições forem cumpridas", "Quando qualquer condição for cumprida",
+    "Dia todo", "Durante o dia", "Durante a noite", "Personalizado", "Condições meteorológicas",
+    "Estado do dispositivo", "condition-add-schedule", "schedule-weekdays-confirm"]) assert.ok(pwa.includes(text), `missing ${text}`);
+});
+
+test("automation actions can be added in order, including delay and other-rule activation", () => {
+  for (const text of ["action-delay-confirm", "automation-target:", "automation-state:",
+    "Enviar notificação", "Alterar modo de ativação"]) assert.ok(pwa.includes(text), `missing ${text}`);
+  assert.match(schema, /MAX_ACTIONS\s*=\s*256/);
+  assert.match(schema, /automation_rule_action_not_found|automation_rule_action_invalid/);
+  assert.match(engine, /_execute_user_automation_sequence/);
+  assert.match(engine, /evaluation_interval_seconds": 1/);
+});
+
+test("schedule rule persistence carries recurrence and combines scope with trigger mode", () => {
+  assert.match(pwa, /trigger_mode:userAutomationConditionMode,validity,actions,enabled:true/);
+  assert.match(pwa, /repeat:draft\.repeat\|\|"daily"/);
+  assert.match(schema, /automation_schedule_repeat_invalid/);
+  assert.match(schema, /weather_state/);
+  assert.match(engine, /scope_ended/);
+  assert.match(engine, /_user_automation_reversal/);
+});

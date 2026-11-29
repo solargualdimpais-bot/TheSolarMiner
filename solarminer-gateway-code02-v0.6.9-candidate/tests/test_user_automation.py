@@ -65,9 +65,11 @@ def test_validate_rule_rejects_invalid_stability_duration(duration):
         user_automation.validate_rule(payload)
 
 
-def test_validate_rule_rejects_unbounded_or_unsupported_actions():
+def test_validate_rule_accepts_many_actions_and_rejects_unsupported_actions():
     payload = valid_rule()
     payload["actions"] *= 5
+    assert len(user_automation.validate_rule(payload)["actions"]) == 10
+    payload["actions"] *= 26
     with pytest.raises(ValueError, match="automation_trigger_or_action_invalid"):
         user_automation.validate_rule(payload)
 
@@ -75,6 +77,47 @@ def test_validate_rule_rejects_unbounded_or_unsupported_actions():
     payload["actions"][0]["operation"] = "toggle"
     with pytest.raises(ValueError, match="automation_action_unsupported"):
         user_automation.validate_rule(payload)
+
+
+def test_validate_rule_accepts_delay_and_automation_actions():
+    payload = valid_rule(actions=[
+        {"type": "delay", "seconds": 60},
+        {"type": "automation", "automation_id": "12345678-1234-4234-8234-123456789abc", "enabled": False},
+    ])
+    normalized = user_automation.validate_rule(payload)
+    assert normalized["actions"] == payload["actions"]
+
+
+def test_validate_rule_persists_multiple_triggers_and_validity_scope():
+    trigger = {"type": "tuya_state", "device_id": "device-3", "code": "presence", "operator": "eq", "value": True}
+    payload = valid_rule(
+        triggers=[valid_rule()["trigger"], trigger], trigger_mode="all",
+        validity={"window": "night", "conditions": [], "condition_mode": "all"},
+    )
+    normalized = user_automation.validate_rule(payload)
+    assert normalized["trigger_mode"] == "all"
+    assert normalized["triggers"] == [valid_rule()["trigger"], {**trigger, "for_seconds": 0}]
+    assert normalized["validity"]["window"] == "night"
+
+
+def test_validate_rule_accepts_weather_as_an_additional_trigger():
+    weather = {"type": "weather_state", "field": "relative_humidity_percent", "operator": "gte", "value": 80}
+    normalized = user_automation.validate_rule(valid_rule(triggers=[valid_rule()["trigger"], weather], trigger_mode="all"))
+    assert normalized["triggers"][1] == {**weather, "value": 80.0}
+
+
+def test_validity_window_rejects_a_sunset_trigger_outside_daytime_scope():
+    now = datetime(2026, 11, 9, 19, 0, tzinfo=timezone.utc)
+    solar = {"__solar__": {"sunrise": "2026-11-09T07:00:00+00:00", "sunset": "2026-11-09T19:00:00+00:00"}}
+    daylight = {"window": "day", "conditions": [], "condition_mode": "all"}
+    assert user_automation.evaluate_validity(daylight, solar, now) is False
+
+
+def test_schedule_solar_offset_applies_before_or_after_solar_event():
+    now = datetime(2026, 11, 9, 18, 45, tzinfo=timezone.utc)
+    solar = {"__solar__": {"sunset": "2026-11-09T19:00:00+00:00"}}
+    trigger = {"type": "schedule", "event": "sunset", "offset_minutes": -15, "weekdays": [0]}
+    assert user_automation.evaluate_trigger(trigger, solar, now) == (True, "Agendado")
 
 
 def test_validate_rule_rejects_non_finite_thresholds():

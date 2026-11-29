@@ -20,6 +20,7 @@ import ssl
 import stat
 import subprocess
 import statistics
+from concurrent.futures import ThreadPoolExecutor
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import sqlite3
 import threading
@@ -72,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.292"
+PACKAGE_VERSION = "0.6.293"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -117,6 +118,11 @@ _smart_engine_urgent_polls: set[tuple[str, str]] = set()
 _smart_engine_urgent_polls_lock = threading.Lock()
 _dispatch_lock = threading.Lock()
 _user_automation_lock = threading.Lock()
+_user_automation_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="user-automation")
+_user_automation_futures: dict[str, Any] = {}
+_user_automation_futures_lock = threading.Lock()
+_user_automation_context_lock = threading.Lock()
+_user_automation_context_cache: dict[str, Any] = {"updated_at": 0.0, "weather": None, "solar": None}
 _dispatch_last_sent: dict[str, tuple[str, float]] = {}
 _deye_history_jobs_lock = threading.Lock()
 _deye_history_jobs: dict[str, dict[str, Any]] = {}
@@ -1976,12 +1982,30 @@ def _user_automation_capabilities() -> dict[str, Any]:
             targets.append({"id": f"shelly-light|{device_id}|light|0", "type": "shelly_light", "device_id": device_id,
                             "component": "light", "channel": 0,
                             "label": f"Shelly · {row['name']} · luminosidade", "operations": ["brightness"]})
+    try:
+        with db() as conn:
+            site = energy_engine.get_config(conn)
+        solar_ready = site.get("site_latitude") is not None and site.get("site_longitude") is not None
+    except (sqlite3.Error, ValueError, TypeError):
+        solar_ready = False
     return {"triggers": triggers[:5000], "targets": targets[:500],
-            "schedule_supported": True, "source": "gateway_local_integrations"}
+            "schedule_supported": True, "solar_schedule_supported": solar_ready,
+            "weather_supported": solar_ready, "source": "gateway_local_integrations"}
 
 
 def _execute_user_automation_action(action: dict[str, Any]) -> dict[str, Any]:
     """Execute only explicit target states through the existing local adapters."""
+    if action.get("type") == "automation":
+        with db() as conn:
+            updated = conn.execute("UPDATE user_automation_rules SET enabled=?,updated_at=? WHERE id=?",
+                                   (int(action["enabled"]), utcnow(), action["automation_id"]))
+            if updated.rowcount != 1:
+                raise ValueError("automation_rule_not_found")
+            audit(conn, None, "user_automation.toggle", action["automation_id"],
+                  "enabled" if action["enabled"] else "disabled", {"source": "automation_action"})
+            conn.commit()
+        return {"command_confirmed": True, "automation_id": action["automation_id"],
+                "enabled": action["enabled"]}
     if action["target_type"] == "tuya":
         config = hardware_integrations.load_config().get("tuya", {})
         result = _smart_device_engine_command("tuya", action["device_id"],
@@ -2009,6 +2033,132 @@ def _execute_user_automation_action(action: dict[str, Any]) -> dict[str, Any]:
             "transport": "shelly_lan"}
 
 
+def _execute_user_automation_sequence(rule_id: str, actions: list[dict[str, Any]]) -> None:
+    """Run one sequence off the one-second evaluator; persist each completed step."""
+    results: list[dict[str, Any]] = []
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT name,runtime_json FROM user_automation_rules WHERE id=? AND enabled=1", (rule_id,)).fetchone()
+        if not row:
+            return
+        name = str(row["name"])
+        runtime = user_automation._json(row["runtime_json"])
+        index = max(0, min(len(actions), int(runtime.get("pending_action_index", 0) or 0)))
+        while index < len(actions):
+            with db() as conn:
+                enabled = conn.execute("SELECT enabled FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()
+            if not enabled or not enabled["enabled"]:
+                return
+            action = actions[index]
+            if action.get("type") == "delay":
+                due = runtime.get("delay_until")
+                if not isinstance(due, (int, float)):
+                    due = time.time() + action["seconds"]
+                    runtime["delay_until"] = due
+                    with db() as conn:
+                        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?",
+                                     (json.dumps(runtime, separators=(",", ":")), rule_id))
+                        conn.commit()
+                while time.time() < due:
+                    time.sleep(min(0.5, max(0.05, due - time.time())))
+                    with db() as conn:
+                        enabled = conn.execute("SELECT enabled FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()
+                    if not enabled or not enabled["enabled"]:
+                        return
+                result = {"delay_completed": True, "seconds": action["seconds"]}
+                runtime.pop("delay_until", None)
+            else:
+                result = _execute_user_automation_action(action)
+            results.append(result)
+            index += 1
+            runtime.update({"pending_action_index": index, "pending_action_results": results,
+                            "attempts": 0, "retry_after": 0})
+            with db() as conn:
+                conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND enabled=1",
+                             (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id))
+                conn.commit()
+        confirmed = all(item.get("command_confirmed", True) is True for item in results)
+        outcome = "confirmed" if confirmed else "unconfirmed"
+        reason = "Todas as ações da sequência terminaram" if confirmed else "A sequência terminou; pelo menos um dispositivo não confirmou a leitura"
+        runtime.update({"pending_action": False, "pending_action_index": 0, "pending_action_results": [],
+                        "retry_after": 0, "attempts": 0, "last_outcome": outcome,
+                        "last_reason": reason, "last_run_at": utcnow()})
+        runtime.pop("pending_action_payload", None)
+        runtime.pop("delay_until", None)
+        with db() as conn:
+            conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?",
+                         (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id))
+            _record_user_automation_event(conn, rule_id, name, outcome, reason,
+                                          {"actions": results, "action_count": len(results)})
+            audit(conn, None, "user_automation.execute", rule_id, outcome,
+                  {"action_count": len(actions), "action_types": [item.get("target_type", item.get("type")) for item in actions]})
+            conn.commit()
+    except Exception as exc:
+        try:
+            with db() as conn:
+                row = conn.execute("SELECT name,runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()
+                if not row:
+                    return
+                runtime = user_automation._json(row["runtime_json"])
+                attempts = min(12, int(runtime.get("attempts", 0) or 0) + 1)
+                reason = f"Ação falhou; o ciclo continua e a sequência será tentada novamente: {str(exc)[:120]}"
+                runtime.update({"pending_action": True, "attempts": attempts,
+                                "retry_after": time.time() + min(300, 5 * (2 ** min(attempts, 6))),
+                                "last_outcome": "failed", "last_reason": reason, "last_run_at": utcnow()})
+                conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?",
+                             (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id))
+                _record_user_automation_event(conn, rule_id, str(row["name"]), "failed", reason,
+                                              {"error_type": type(exc).__name__})
+                audit(conn, None, "user_automation.execute", rule_id, "failed", {"error_type": type(exc).__name__})
+                conn.commit()
+        except Exception:
+            LOG.exception("Could not persist user automation sequence failure id=%s", rule_id)
+        LOG.warning("User automation sequence failed id=%s type=%s", rule_id, type(exc).__name__)
+
+
+def _user_automation_baseline(actions: list[dict[str, Any]], telemetry: dict[str, Any]) -> dict[str, bool]:
+    baseline: dict[str, bool] = {}
+    for action in actions:
+        if action.get("target_type") not in {"tuya", "shelly"} or action.get("operation") != "switch":
+            continue
+        device_key = action.get("device_id") if action["target_type"] == "tuya" else f"__shelly__:{action.get('device_id')}"
+        device = telemetry.get(device_key, {})
+        status = device.get("status", []) if isinstance(device, dict) else []
+        value = None
+        if action["target_type"] == "tuya":
+            entry = next((item for item in status if isinstance(item, dict) and item.get("code") == action.get("code")), None)
+            value = entry.get("value") if isinstance(entry, dict) else None
+            key = f"tuya|{action['device_id']}|{action['code']}"
+        else:
+            channel = str(action.get("channel", 0))
+            if isinstance(status, dict):
+                component = status.get(f"switch:{channel}") or status.get(f"light:{channel}") or status.get(f"rgb:{channel}")
+                value = component.get("output", component.get("ison")) if isinstance(component, dict) else None
+            elif isinstance(status, list):
+                entry = next((item for item in status if isinstance(item, dict) and str(item.get("id", 0)) == channel), None)
+                value = entry.get("output", entry.get("ison")) if isinstance(entry, dict) else None
+            key = f"shelly|{action['device_id']}|{channel}"
+        if isinstance(value, bool):
+            baseline[key] = value
+    return baseline
+
+
+def _user_automation_reversal(actions: list[dict[str, Any]], baseline: dict[str, Any]) -> list[dict[str, Any]]:
+    final: dict[str, dict[str, Any]] = {}
+    for action in actions:
+        if action.get("target_type") in {"tuya", "shelly"} and action.get("operation") == "switch":
+            key = f"tuya|{action['device_id']}|{action['code']}" if action["target_type"] == "tuya" else f"shelly|{action['device_id']}|{action['channel']}"
+            final[key] = action
+    reverse = []
+    for key, action in final.items():
+        previous = baseline.get(key)
+        if isinstance(previous, bool) and previous != action.get("on"):
+            reverse.append({"target_type": action["target_type"], "operation": "switch", "device_id": action["device_id"],
+                            **({"code": action["code"]} if action["target_type"] == "tuya" else {"channel": action["channel"]}),
+                            "on": previous})
+    return reverse
+
+
 def _run_user_automations_once() -> dict[str, int]:
     """Evaluate rules serially; stale readings fail closed and rules fire once per true edge."""
     if not _user_automation_lock.acquire(blocking=False):
@@ -2017,17 +2167,28 @@ def _run_user_automations_once() -> dict[str, int]:
     try:
         with db() as conn:
             rows = [dict(row) for row in conn.execute("SELECT * FROM user_automation_rules WHERE enabled=1 ORDER BY created_at,id")]
-        telemetry = _smart_engine_automation_telemetry()
+        telemetry = _user_automation_telemetry()
         now = datetime.now().astimezone()
         for row in rows:
             evaluated += 1
+            with _user_automation_futures_lock:
+                active_future = _user_automation_futures.get(row["id"])
+                if active_future is not None and active_future.done():
+                    _user_automation_futures.pop(row["id"], None)
+                    active_future = None
+            if active_future is not None:
+                continue
             trigger = user_automation._json(row["trigger_json"])
+            logic = user_automation._json(row.get("logic_json", "{}"))
+            if not isinstance(logic, dict): logic = {}
+            triggers = logic.get("triggers") if isinstance(logic.get("triggers"), list) else [trigger]
+            validity = logic.get("validity") if isinstance(logic.get("validity"), dict) else {"window": "all_day", "conditions": []}
             actions = user_automation._json(row["action_json"])
             if isinstance(actions, dict): actions = [actions]
             runtime = user_automation._json(row["runtime_json"])
             previous_runtime_json = row["runtime_json"]
             if not isinstance(runtime, dict): runtime = {}
-            if not isinstance(trigger, dict) or not isinstance(actions, list) or not actions or len(actions) > 8:
+            if not isinstance(trigger, dict) or not isinstance(triggers, list) or not triggers or not isinstance(actions, list) or not actions or len(actions) > user_automation.MAX_ACTIONS:
                 LOG.error("User automation rule is invalid id=%s", row["id"])
                 runtime.update({"last_outcome": "blocked", "last_reason": "Regra inválida; edita ou elimina esta regra"})
                 serialized = json.dumps(runtime, ensure_ascii=False, separators=(",", ":"))
@@ -2036,7 +2197,16 @@ def _run_user_automations_once() -> dict[str, int]:
                         conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?", (serialized, row["id"]))
                         conn.commit()
                 continue
-            matched, reason = user_automation.evaluate_trigger(trigger, telemetry, now)
+            results_by_trigger = [user_automation.evaluate_trigger(item, telemetry, now) for item in triggers if isinstance(item, dict)]
+            mode = logic.get("trigger_mode", "any")
+            matched = (all(item[0] for item in results_by_trigger) if mode == "all" else any(item[0] for item in results_by_trigger)) if results_by_trigger else False
+            reason = "Condições de ativação cumpridas" if matched else next((item[1] for item in results_by_trigger if not item[0]), "Condição falsa")
+            scope_valid = user_automation.evaluate_validity(validity, telemetry, now)
+            bounded_scope = validity.get("window", "all_day") != "all_day" or bool(validity.get("conditions"))
+            scope_ended = (bounded_scope and not scope_valid and runtime.get("scope_active") is True
+                           and runtime.get("pending_action") is not True)
+            scope_restore_actions = (_user_automation_reversal(actions, runtime.get("scope_baseline", {}))
+                                     if scope_ended else [])
             stamp = utcnow()
             try: retry_after = float(runtime.get("retry_after", 0) or 0)
             except (TypeError, ValueError, OverflowError): retry_after = time.time() + 300
@@ -2046,36 +2216,64 @@ def _run_user_automations_once() -> dict[str, int]:
             elif runtime.get("pending_action") is True:
                 should_fire = False
                 runtime.update({"last_outcome": "waiting", "last_reason": "A aguardar repetição segura da ação"})
-            elif trigger.get("type") == "schedule":
+            elif any(item.get("type") == "schedule" for item in triggers if isinstance(item, dict)):
                 day_key = now.date().isoformat()
-                should_fire = matched and runtime.get("last_schedule_day") != day_key
+                is_once = any(item.get("type") == "schedule" and item.get("repeat") == "once" for item in triggers if isinstance(item, dict))
+                should_fire = matched and scope_valid and runtime.get("last_schedule_day") != day_key and runtime.get("trigger_active") is not True and not (is_once and runtime.get("schedule_completed") is True)
                 if not matched:
+                    runtime["trigger_active"] = False
                     runtime.update({"last_outcome": "waiting", "last_reason": reason})
+                elif not scope_valid:
+                    runtime["trigger_active"] = True
+                    runtime.update({"last_outcome": "waiting", "last_reason": "A condição não cruza com o âmbito de validade"})
             else:
                 if not matched:
-                    runtime.update({"condition_since": None, "fired_for_condition": False,
+                    runtime.update({"condition_since": None, "fired_for_condition": False, "trigger_active": False,
                                     "last_outcome": "waiting", "last_reason": reason})
                     should_fire = False
                 else:
-                    since = runtime.get("condition_since")
-                    if not isinstance(since, (int, float)):
+                    runtime["trigger_active"] = True
+                    if not scope_valid:
+                        runtime.update({"last_outcome": "waiting", "last_reason": "A condição não cruza com o âmbito de validade"})
+                        should_fire = False
+                        since = None
+                    else:
+                        since = runtime.get("condition_since")
+                    if scope_valid and not isinstance(since, (int, float)):
                         since = time.time()
                         runtime["condition_since"] = since
-                    due = time.time() - since >= int(trigger.get("for_seconds", 0))
+                    due = bool(scope_valid and time.time() - since >= max((int(item.get("for_seconds", 0)) for item in triggers if isinstance(item, dict)), default=0))
                     should_fire = due and runtime.get("fired_for_condition") is not True
                     runtime.update({"last_outcome": "ready" if due else "waiting",
                                     "last_reason": "Condição estabilizada" if due else "A aguardar estabilidade da condição"})
+            if scope_ended:
+                runtime["scope_active"] = False
+                runtime["scope_baseline"] = {}
+                if scope_restore_actions:
+                    actions = scope_restore_actions
+                    should_fire = True
+                    retry_pending = False
+                    runtime.update({"last_reason": "O âmbito terminou; a restaurar o estado anterior dos dispositivos"})
             if should_fire:
-                # Explicit ON/OFF/level assignments are idempotent. Persist a bounded
-                # retry record before network I/O so a process restart can resume it.
                 if not retry_pending:
                     runtime["pending_action"] = True
                     runtime["pending_action_payload"] = actions
+                    runtime["pending_action_index"] = 0
+                    runtime["pending_action_results"] = []
                     runtime["attempts"] = 0
-                    if trigger.get("type") == "schedule": runtime["last_schedule_day"] = now.date().isoformat()
-                    else: runtime["fired_for_condition"] = True
+                    runtime["retry_after"] = 0
+                    if scope_restore_actions:
+                        runtime["scope_exit_restore"] = True
+                    else:
+                        if bounded_scope:
+                            runtime["scope_active"] = True
+                            runtime["scope_baseline"] = _user_automation_baseline(actions, telemetry)
+                        if any(item.get("type") == "schedule" for item in triggers if isinstance(item, dict)):
+                            runtime["last_schedule_day"] = now.date().isoformat()
+                            if any(item.get("type") == "schedule" and item.get("repeat") == "once" for item in triggers if isinstance(item, dict)):
+                                runtime["schedule_completed"] = True
+                        else: runtime["fired_for_condition"] = True
                 actions = runtime.get("pending_action_payload") if isinstance(runtime.get("pending_action_payload"), list) else actions
-                runtime["attempts"] = int(runtime.get("attempts", 0) or 0) + 1
                 runtime.update({"last_outcome": "running", "last_reason": "A executar ação", "last_run_at": stamp})
                 with db() as conn:
                     cursor = conn.execute("""UPDATE user_automation_rules SET runtime_json=?
@@ -2087,33 +2285,15 @@ def _run_user_automations_once() -> dict[str, int]:
                 # was still committed against an enabled rule.
                 if cursor.rowcount != 1:
                     continue
-                try:
-                    results = [_execute_user_automation_action(action) for action in actions]
-                    result = {"actions": results, "action_count": len(results)}
-                    confirmed = all(item.get("command_confirmed") is True for item in results)
-                    outcome = "confirmed" if confirmed else "unconfirmed"
-                    reason = "Todas as ações foram confirmadas" if confirmed else "Pelo menos uma ação não teve confirmação de leitura"
-                    runtime.update({"pending_action": False, "retry_after": 0, "attempts": 0})
-                    runtime.pop("pending_action_payload", None)
-                    fired += 1
-                except Exception as exc:
-                    result = {"error": str(exc)[:160], "error_type": type(exc).__name__}
-                    attempts = int(runtime.get("attempts", 1) or 1)
-                    exhausted = attempts >= 12
-                    runtime.update({"pending_action": not exhausted,
-                                    "retry_after": time.time() + min(300, 5 * (2 ** min(attempts, 6))) if not exhausted else 0})
-                    if exhausted:
-                        runtime.pop("pending_action_payload", None)
-                    outcome, reason = "failed", (f"Ação falhou após {attempts} tentativas; repetição automática interrompida: {str(exc)[:150]}"
-                                                   if exhausted else f"Ação falhou; nova tentativa segura agendada: {str(exc)[:150]}")
-                runtime.update({"last_outcome": outcome, "last_reason": reason, "last_run_at": utcnow()})
-                with db() as conn:
-                    conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?",
-                                 (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), row["id"]))
-                    _record_user_automation_event(conn, row["id"], row["name"], outcome, reason, result)
-                    audit(conn, None, "user_automation.execute", row["id"], outcome,
-                          {"action_count": len(actions), "action_types": [item.get("target_type") for item in actions]})
-                    conn.commit()
+                with _user_automation_futures_lock:
+                    future = _user_automation_futures.get(row["id"])
+                    if future is not None and future.done():
+                        _user_automation_futures.pop(row["id"], None)
+                        future = None
+                    if future is None:
+                        _user_automation_futures[row["id"]] = _user_automation_executor.submit(
+                            _execute_user_automation_sequence, row["id"], actions)
+                fired += 1
             else:
                 serialized = json.dumps(runtime, ensure_ascii=False, separators=(",", ":"))
                 if serialized != previous_runtime_json:
@@ -2133,7 +2313,7 @@ async def _user_automation_loop() -> None:
             raise
         except Exception as exc:
             LOG.warning("User automation evaluation failed (%s)", type(exc).__name__)
-        await asyncio.sleep(5)
+        await asyncio.sleep(1)
 
 
 def _read_tesla_local_presence() -> dict[str, Any]:
@@ -2280,19 +2460,50 @@ def _smart_engine_automation_telemetry() -> dict[str, dict[str, Any]]:
         return result
     now = time.time()
     for key, raw in snapshot.items():
-        if not isinstance(key, str) or not key.startswith("tuya:") or not isinstance(raw, dict):
+        if not isinstance(key, str) or not key.startswith(("tuya:", "shelly:")) or not isinstance(raw, dict):
             continue
-        device_id = key.split(":", 1)[1]
-        view = _smart_engine_device_view("tuya", device_id, now=now)
-        result[device_id] = {
+        provider, device_id = key.split(":", 1)
+        view = _smart_engine_device_view(provider, device_id, now=now)
+        result[device_id if provider == "tuya" else f"__shelly__:{device_id}"] = {
             "device_engine_managed": True,
             "connection_state": "local_responded" if view.get("lan_online") else "offline",
             "verified": bool(view.get("lan_online")),
             "measurement_valid": bool(view.get("measurement_valid")),
-            "status": raw.get("status") if isinstance(raw.get("status"), list) else [],
+            "status": raw.get("status") if isinstance(raw.get("status"), (dict, list)) else [],
             "observed_at": raw.get("observed_at"),
             "last_attempt_at": raw.get("last_attempt_at"),
         }
+    return result
+
+
+def _user_automation_telemetry() -> dict[str, Any]:
+    """Combine fresh local device samples with a short-lived Gateway weather/solar snapshot."""
+    result: dict[str, Any] = _smart_engine_automation_telemetry()
+    now = time.monotonic()
+    with _user_automation_context_lock:
+        refresh = now - float(_user_automation_context_cache.get("updated_at", 0)) >= 60
+    if refresh:
+        weather_current = solar_today = None
+        try:
+            with db() as conn:
+                summary = energy_engine.build_summary(conn)
+            forecast = summary.get("forecast", {}) if isinstance(summary, dict) else {}
+            weather = forecast.get("weather", {}) if isinstance(forecast, dict) else {}
+            weather_current = weather.get("current") if isinstance(weather, dict) else None
+            daily = weather.get("daily_forecast", []) if isinstance(weather, dict) else []
+            local_date = datetime.now().astimezone().date().isoformat()
+            solar_today = next((item for item in daily if isinstance(item, dict) and item.get("date") == local_date), None)
+        except Exception as exc:
+            LOG.debug("Automation weather snapshot unavailable (%s)", type(exc).__name__)
+        with _user_automation_context_lock:
+            _user_automation_context_cache.update({"updated_at": now,
+                "weather": weather_current if isinstance(weather_current, dict) else None,
+                "solar": solar_today if isinstance(solar_today, dict) else None})
+    with _user_automation_context_lock:
+        weather = _user_automation_context_cache.get("weather")
+        solar = _user_automation_context_cache.get("solar")
+    if weather: result["__weather__"] = weather
+    if solar: result["__solar__"] = solar
     return result
 
 
@@ -4018,9 +4229,27 @@ def energy_categories(session: dict[str, Any] = Depends(require_permission("read
 def _validate_user_automation_capability(rule: dict[str, Any]) -> None:
     caps = _user_automation_capabilities()
     trigger, actions = rule["trigger"], rule["actions"]
-    if trigger["type"] == "tuya_state" and not any(item["device_id"] == trigger["device_id"] and item["code"] == trigger["code"] for item in caps["triggers"]):
-        raise HTTPException(422, "automation_trigger_not_available_locally")
+    for item in rule.get("triggers", [trigger]):
+        if item["type"] == "tuya_state" and not any(cap["device_id"] == item["device_id"] and cap["code"] == item["code"] for cap in caps["triggers"]):
+            raise HTTPException(422, "automation_trigger_not_available_locally")
+        if item["type"] == "schedule" and item.get("event") in {"sunrise", "sunset"} and not caps.get("solar_schedule_supported"):
+            raise HTTPException(422, "automation_solar_schedule_not_available")
+        if item["type"] == "weather_state" and not caps.get("weather_supported"):
+            raise HTTPException(422, "automation_weather_not_available")
+    for item in [*rule.get("conditions", []), *rule.get("validity", {}).get("conditions", [])]:
+        if item["type"] == "tuya_state" and not any(cap["device_id"] == item["device_id"] and cap["code"] == item["code"] for cap in caps["triggers"]):
+            raise HTTPException(422, "automation_condition_not_available_locally")
+        if item["type"] == "weather_state" and not caps.get("weather_supported"):
+            raise HTTPException(422, "automation_weather_not_available")
     for action in actions:
+        if action.get("type") == "delay":
+            continue
+        if action.get("type") == "automation":
+            with db() as conn:
+                exists = conn.execute("SELECT 1 FROM user_automation_rules WHERE id=?", (action["automation_id"],)).fetchone()
+            if not exists:
+                raise HTTPException(422, "automation_rule_action_not_found")
+            continue
         expected_type = "tuya" if action["target_type"] == "tuya" else "shelly_light" if action["operation"] == "brightness" else "shelly"
         if not any(item["type"] == expected_type and item["device_id"] == action["device_id"]
                    and (item.get("code") == action.get("code") if expected_type == "tuya" else
@@ -4036,7 +4265,7 @@ def read_user_automations(session: dict[str, Any] = Depends(require_permission("
         rules = user_automation.list_rules(conn)
         events = user_automation.history(conn, 50)
     return {"rules": rules, "history": events, "capabilities": _user_automation_capabilities(),
-            "engine": {"state": "running", "evaluation_interval_seconds": 5, "local_only": True,
+            "engine": {"state": "running", "evaluation_interval_seconds": 1, "local_only": True,
                        "measurement_validity_policy": "five_times_device_latency"}}
 
 
@@ -4053,9 +4282,11 @@ def create_user_automation(payload: dict[str, Any], session: dict[str, Any] = De
         count = conn.execute("SELECT COUNT(*) FROM user_automation_rules").fetchone()[0]
         if count >= user_automation.MAX_RULES:
             raise HTTPException(409, "automation_limit_reached")
-        conn.execute("INSERT INTO user_automation_rules(id,name,enabled,trigger_json,action_json,runtime_json,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        logic = {key: rule[key] for key in ("triggers", "trigger_mode", "conditions", "condition_mode", "validity")}
+        conn.execute("INSERT INTO user_automation_rules(id,name,enabled,trigger_json,action_json,runtime_json,created_by,created_at,updated_at,logic_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (rule_id, rule["name"], int(rule["enabled"]), json.dumps(rule["trigger"], ensure_ascii=False),
-             json.dumps(rule["actions"], ensure_ascii=False), "{}", session["user_id"], stamp, stamp))
+             json.dumps(rule["actions"], ensure_ascii=False), "{}", session["user_id"], stamp, stamp,
+             json.dumps(logic, ensure_ascii=False)))
         audit(conn, session["user_id"], "user_automation.create", rule_id, "success", {"enabled": rule["enabled"]})
         conn.commit()
         created = next(item for item in user_automation.list_rules(conn) if item["id"] == rule_id)
@@ -4076,9 +4307,10 @@ def update_user_automation(rule_id: str, payload: dict[str, Any], session: dict[
         old = conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()
         if not old:
             raise HTTPException(404, "automation_not_found")
-        conn.execute("UPDATE user_automation_rules SET name=?,enabled=?,trigger_json=?,action_json=?,runtime_json=?,updated_at=? WHERE id=?",
+        logic = {key: rule[key] for key in ("triggers", "trigger_mode", "conditions", "condition_mode", "validity")}
+        conn.execute("UPDATE user_automation_rules SET name=?,enabled=?,trigger_json=?,action_json=?,runtime_json=?,updated_at=?,logic_json=? WHERE id=?",
             (rule["name"], int(rule["enabled"]), json.dumps(rule["trigger"], ensure_ascii=False),
-             json.dumps(rule["actions"], ensure_ascii=False), "{}", utcnow(), rule_id))
+             json.dumps(rule["actions"], ensure_ascii=False), "{}", utcnow(), json.dumps(logic, ensure_ascii=False), rule_id))
         audit(conn, session["user_id"], "user_automation.update", rule_id, "success", {"enabled": rule["enabled"]})
         conn.commit()
         saved = next(item for item in user_automation.list_rules(conn) if item["id"] == rule_id)
@@ -4107,9 +4339,17 @@ def dry_run_user_automation(payload: dict[str, Any], session: dict[str, Any] = D
     _validate_user_automation_capability(rule)
     with db() as conn:
         _require_owner(session, conn)
-    telemetry = _smart_engine_automation_telemetry()
-    matched, reason = user_automation.evaluate_trigger(rule["trigger"], telemetry if isinstance(telemetry, dict) else {}, datetime.now().astimezone())
-    return {"matched": matched, "reason": reason, "command_sent": False}
+    telemetry = _user_automation_telemetry()
+    now = datetime.now().astimezone()
+    trigger_results = [user_automation.evaluate_trigger(item, telemetry, now) for item in rule.get("triggers", [rule["trigger"]])]
+    mode = rule.get("trigger_mode", "any")
+    triggered = all(item[0] for item in trigger_results) if mode == "all" else any(item[0] for item in trigger_results)
+    valid = user_automation.evaluate_validity(rule.get("validity", {"window": "all_day", "conditions": []}), telemetry, now)
+    return {"matched": triggered and valid,
+            "reason": "Condições e âmbito de validade compatíveis" if triggered and valid else
+                      "A condição não cruza com o âmbito de validade" if triggered else
+                      next((item[1] for item in trigger_results if not item[0]), "Condição falsa"),
+            "trigger_matched": triggered, "validity_matched": valid, "command_sent": False}
 
 
 @app.get("/api/v1/site/profile")
