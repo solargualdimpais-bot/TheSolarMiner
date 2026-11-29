@@ -4722,10 +4722,12 @@ function renderLocalNetworkResults(report){
     const matches=(host.matched_devices||[]).map(device=>`${esc(device.name)}${device.device_id?` · ${esc(device.device_id)}`:""}`).join("<br>")||"—";
     const conflict=host.mac&&conflicts.has(String(host.mac).toUpperCase());
     const stage=stageFor(host);
-    const methods=(host.discovery_methods||[]).map(method=>({arp_sweep:"ARP ativo · resposta capturada",tcp:"TCP",icmp:"Ping",ssdp:"SSDP/UPnP",mdns:"mDNS/Bonjour",dhcp:"DHCP passivo",nmap:"Nmap TCP/UDP",arp_neighbor:"Tabela de vizinhos · IP respondeu"}[method]||method)).join(", ")||"\u2014";
+    const methods=(host.discovery_methods||[]).map(method=>({arp_sweep:"ARP ativo · resposta capturada",tcp:"TCP",icmp:"Ping",ssdp:"SSDP/UPnP",mdns:"mDNS/Bonjour",dhcp:"DHCP passivo",nmap:"Nmap TCP/UDP",http_fingerprint:"HTTP/TLS",arp_neighbor:"Tabela de vizinhos · IP respondeu"}[method]||method)).join(", ")||"\u2014";
     const ipLabel=`${esc(host.ip)}${host.is_router?' <span class="source-tag">Router</span>':host.network_correlation?.access_point_candidate?' <span class="source-tag">Possível AP/router</span>':''}`;
     const serviceSummary=(host.service_details?.nmap_services||[]).map(service=>`${service.port}/${service.protocol||"tcp"} ${service.name||""}${service.product?` ${service.product}`:""}${service.version?` ${service.version}`:""}${service.output?`: ${service.output}`:""}`).join(", ");
-    const fingerprints=[host.os_guess,serviceSummary].filter(Boolean).join(" · ");
+    const httpSummary=[host.service_details?.http_title,host.service_details?.http_server,host.service_details?.tls_version].filter(Boolean).join(" · ");
+    const upnpSummary=[host.service_details?.upnp_friendly_name,host.service_details?.upnp_manufacturer,host.service_details?.upnp_model].filter(Boolean).join(" · ");
+    const fingerprints=[host.os_guess,serviceSummary,httpSummary,upnpSummary].filter(Boolean).join(" · ");
     const macLabel=`${esc(host.mac||"MAC não visível")}${host.arp_mac&&host.arp_mac!==host.mac?`<br>ARP: ${esc(host.arp_mac)}`:""}${host.nmap_mac&&host.nmap_mac!==host.mac?`<br>Nmap: ${esc(host.nmap_mac)}`:""}${host.client_mac&&host.client_mac!==host.mac?`<br>MAC cliente (DHCP): ${esc(host.client_mac)}`:""}${conflict?' <span class="source-tag">MAC partilhado · possível router/extensor</span>':''}`;
     return `<tr${conflict?' class="warning-row"':''} data-network-device-row="${index}" data-network-stage="${stage}"${lastLocalNetworkScanFilter!=="all"&&lastLocalNetworkScanFilter!==stage?' hidden':''}><td><span class="network-stage network-stage-${stage}">${stageLabel[stage]}</span></td><td>${ipLabel}</td><td>${macLabel}</td><td>${esc(host.friendly_name||host.hostname||"—")}</td><td>${esc(host.manufacturer||"—")}</td><td>${esc(host.model||"—")}</td><td>${matches}</td><td>${esc(methods)}${fingerprints?`<br>${esc(fingerprints)}`:""}</td><td>${(host.open_ports||[]).map(port=>esc(port)).join(", ")||"—"}</td><td><button type="button" class="button secondary" data-network-device-open="${index}">${stage==="integrated"?"Ver associado":"Abrir / adicionar"}</button></td></tr>`;
   }).join("");
@@ -4766,7 +4768,23 @@ function openLocalNetworkDeviceDetails(index,hostOverride=null){
   $("#network-device-detail-ip").textContent=ip;
   $("#network-device-detail-mac").textContent=host.client_mac&&host.client_mac!==host.mac?`MAC observado por DHCP: ${host.client_mac}; MAC ARP/Nmap: ${host.mac||"não visível"}`:host.mac||"Não visível na descoberta; podes introduzir o MAC manualmente.";
   $("#network-device-detail-mac-source").textContent=host.client_mac&&host.client_mac!==host.mac?"MAC do cliente observado num pedido DHCP; MAC ARP/Nmap pode ser do extensor":host.mac_ip_conflict&&!host.client_mac?"Este MAC aparece em vários IPs, possivelmente por proxy do extensor. Sem MAC DHCP do cliente, não é guardado como dispositivo individual.":host.mac_source==="active_arp"?"Resposta ARP capturada nesta pesquisa":host.mac_source==="nmap_arp"?"MAC anunciado na resposta Nmap":host.mac_source==="neighbor_table"?"Tabela de vizinhos; o IP respondeu nesta pesquisa":host.mac_source==="dhcp_client_id"?"MAC do cliente observado num pedido DHCP":"Sem MAC confirmado nesta pesquisa";
-  $("#network-device-detail-discovery").textContent=(host.discovery_methods||[]).map(method=>({arp_sweep:"ARP ativo",tcp:"TCP",icmp:"Ping",ssdp:"SSDP/UPnP",mdns:"mDNS/Bonjour",dhcp:"DHCP passivo",nmap:"Nmap TCP/UDP",arp_neighbor:"Tabela de vizinhos"}[method]||method)).join(", ")||"—";
+  const discoveryLabels=(host.discovery_methods||[]).map(method=>({arp_sweep:"ARP ativo",tcp:"TCP",icmp:"Ping",ssdp:"SSDP/UPnP",mdns:"mDNS/Bonjour",dhcp:"DHCP passivo",nmap:"Nmap TCP/UDP",http_fingerprint:"HTTP/TLS",arp_neighbor:"Tabela de vizinhos"}[method]||method));
+  const evidence=host.service_details||{};
+  const nmapEvidence=(evidence.nmap_services||[]).slice(0,8).map(service=>`${service.port}/${service.protocol||"tcp"} ${service.product||service.name||"serviço"}${service.version?` ${service.version}`:""}`);
+  const evidenceLabels=[
+    host.dhcp_vendor_class&&`DHCP: ${host.dhcp_vendor_class}`,
+    Array.isArray(host.dhcp_parameter_request_list)&&host.dhcp_parameter_request_list.length&&`DHCP opções: ${host.dhcp_parameter_request_list.join(",")}`,
+    evidence.upnp_friendly_name&&`Nome UPnP: ${evidence.upnp_friendly_name}`,
+    evidence.upnp_manufacturer&&`Fabricante UPnP: ${evidence.upnp_manufacturer}`,
+    evidence.upnp_model&&`Modelo UPnP: ${evidence.upnp_model}`,
+    evidence.http_title&&`Título HTTP: ${evidence.http_title}`,
+    evidence.http_server&&`Servidor HTTP: ${evidence.http_server}`,
+    evidence.tls_version&&`TLS: ${evidence.tls_version}`,
+    evidence.ssdp_server&&`SSDP: ${evidence.ssdp_server}`,
+    ...nmapEvidence
+  ].filter(Boolean);
+  const discoveryText=[...discoveryLabels,...(evidenceLabels.length?[`Sinais: ${evidenceLabels.join(" · ").slice(0,1000)}`]:[])].join(", ");
+  $("#network-device-detail-discovery").textContent=discoveryText||"—";
   $("#network-device-detail-name").value=match.name||host.friendly_name||host.hostname||"";
   $("#network-device-detail-ip-input").value=host.ip||"";
   $("#network-device-detail-mac-input").value=host.client_mac||host.mac||"";

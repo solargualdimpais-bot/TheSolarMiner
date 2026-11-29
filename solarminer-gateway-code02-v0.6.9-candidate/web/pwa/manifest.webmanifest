@@ -2,7 +2,7 @@
   "id": ".",
   "name": "The Solar Miner",
   "short_name": "Solar Miner",
-  "description": "The Solar Miner PWA v0.5.219: automatismos com condições múltiplas e tarefas sequenciais.",
+  "description": "The Solar Miner PWA v0.5.220: descoberta de rede com análise multicamada.",
   "lang": "pt-PT",
   "start_url": "./",
   "scope": "./",

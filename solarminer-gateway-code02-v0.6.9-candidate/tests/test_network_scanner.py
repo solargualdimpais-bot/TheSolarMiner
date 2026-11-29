@@ -122,7 +122,7 @@ def test_scan_reports_direct_arp_tcp_and_ping_without_scanning_gateway_address(m
     assert report["hosts"][2]["discovery_methods"] == ["icmp"]
     assert report["hosts"][3]["mac"] == "AA:BB:CC:DD:EE:05"
     assert report["mac_ip_conflicts"] == []
-    assert report["discovery_counts"] == {"arp": 2, "announcements": 0, "nmap": 0, "dhcp": 0, "tcp": 1, "icmp": 1}
+    assert report["discovery_counts"] == {"arp": 2, "announcements": 0, "nmap": 0, "dhcp": 0, "tcp": 1, "icmp": 1, "http_fingerprints": 0}
 
 
 def test_scan_exposes_missing_interface_discovery(monkeypatch):
