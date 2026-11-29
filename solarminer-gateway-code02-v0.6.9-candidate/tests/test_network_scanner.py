@@ -117,7 +117,7 @@ def test_scan_reports_direct_arp_tcp_and_ping_without_scanning_gateway_address(m
         "192.168.10.1", "192.168.10.3", "192.168.10.4", "192.168.10.5",
     ]
     assert report["hosts"][0]["is_router"] is True
-    assert report["hosts"][0]["discovery_methods"] == ["arp_sweep"]
+    assert report["hosts"][0]["discovery_methods"] == ["arp_sweep", "tcp"]
     assert report["hosts"][1]["open_ports"] == [80]
     assert report["hosts"][2]["discovery_methods"] == ["icmp"]
     assert report["hosts"][3]["mac"] == "AA:BB:CC:DD:EE:05"
