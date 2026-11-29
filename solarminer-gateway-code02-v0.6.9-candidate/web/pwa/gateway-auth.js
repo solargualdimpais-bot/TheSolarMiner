@@ -821,8 +821,10 @@ export async function discoverGatewayTuyaLanDevices() {
   return gatewayApi("/api/v1/integrations/tuya/lan-discovery", { method: "POST", body: {} });
 }
 export async function scanGatewayLocalNetwork() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 120000);
   try {
-    return await gatewayApi("/api/v1/network/scan", { method: "POST", body: {} });
+    return await gatewayApi("/api/v1/network/scan", { method: "POST", body: {}, signal: controller.signal });
   } catch (error) {
     // Browsers hide the underlying cause of cross-origin TLS/network failures
     // behind generic errors such as "Load failed". Make it clear that no scan
@@ -833,6 +835,8 @@ export async function scanGatewayLocalNetwork() {
       throw transportError;
     }
     throw error;
+  } finally {
+    clearTimeout(timer);
   }
 }
 export async function readGatewayDeviceInventory() {

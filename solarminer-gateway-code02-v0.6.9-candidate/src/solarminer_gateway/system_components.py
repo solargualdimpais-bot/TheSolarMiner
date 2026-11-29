@@ -43,6 +43,7 @@ REQUIRED_COMPONENTS = (
     "usr/bin/solarminer-update-check-daily",
     "usr/sbin/solarminer-update-apply",
     "usr/sbin/solarminer-intelligence-bootstrap",
+    "usr/sbin/solarminer-ensure-nmap",
     "usr/bin/solarminer-update-broker",
     "usr/bin/solarminer-intelligence-bootstrap-broker",
     "usr/lib/solarminer-gateway/solarminer_gateway/system_update_pipeline.py",

@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.294"
+PACKAGE_VERSION = "0.6.295"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -6968,7 +6968,7 @@ def scan_local_network(session: dict[str, Any] = Depends(require_permission("man
         if actor["role"] != "owner":
             raise HTTPException(403, "owner_required")
         try:
-            report = network_scanner.scan_attached_networks()
+            report = network_scanner.scan_attached_networks(include_nmap=True)
             _enrich_shelly_scan(report)
             # The general LAN scan must not wait on BLE bridge scans. Those can
             # take up to 30 seconds per bridge; explicit bridge discovery owns
@@ -7019,14 +7019,16 @@ def scan_local_network(session: dict[str, Any] = Depends(require_permission("man
         ips_by_mac: dict[str, set[str]] = {}
         for host in report.get("hosts", []):
             mac = _inventory_mac(host.get("mac"))
+            dhcp_mac = _inventory_mac(host.get("dhcp_mac"))
             ip = str(host.get("ip") or "").strip()
-            if not mac:
-                continue
-            if ip and not host.get("mac_ip_conflict"):
-                ips_by_mac.setdefault(mac, set()).add(ip)
-            for candidate in host.get("ip_candidates", []):
-                if isinstance(candidate, str) and candidate:
-                    ips_by_mac.setdefault(mac, set()).add(candidate)
+            if ip and dhcp_mac:
+                ips_by_mac.setdefault(dhcp_mac, set()).add(ip)
+            if mac:
+                if ip and not host.get("mac_ip_conflict"):
+                    ips_by_mac.setdefault(mac, set()).add(ip)
+                for candidate in host.get("ip_candidates", []):
+                    if isinstance(candidate, str) and candidate:
+                        ips_by_mac.setdefault(mac, set()).add(candidate)
         for item in shelly_devices:
             mac = _inventory_mac(item.get("mac"))
             if mac:
@@ -7095,9 +7097,9 @@ def scan_local_network(session: dict[str, Any] = Depends(require_permission("man
             if mac and (len(candidates) > 1 or mac in conflicted_macs):
                 host["mac_ip_conflict"] = True
                 host["ip_candidates"] = candidates or list(host.get("ip_candidates", []))
-                host["ip"] = ""
+                host["mac_ip_shared"] = True
         for host in report["hosts"]:
-            mac = _inventory_mac(host.get("mac"))
+            mac = _inventory_mac(host.get("dhcp_mac") or host.get("mac"))
             inventory = stored.get(mac)
             refs = identities.get(mac, [])
             central = conn.execute("SELECT * FROM gateway_device_inventory WHERE mac=? LIMIT 1", (mac,)).fetchone() if mac else None
@@ -7256,7 +7258,8 @@ def save_local_network_device(payload: dict[str, Any],
             LOG.warning("Network device verification failed (%s)", type(exc).__name__)
             raise HTTPException(502, "network_device_verification_failed") from exc
         matching_hosts = [item for item in report.get("hosts", [])
-                          if str(item.get("mac") or "").strip().upper() == mac]
+                          if mac in {str(item.get("mac") or "").strip().upper(),
+                                     str(item.get("dhcp_mac") or "").strip().upper()}]
         if not matching_hosts:
             raise HTTPException(409, "network_device_not_seen_in_current_scan")
         if requested_ip and not any(str(item.get("ip") or "") == requested_ip for item in matching_hosts):
@@ -7264,10 +7267,12 @@ def save_local_network_device(payload: dict[str, Any],
         host = matching_hosts[0]
         observed_ips = {str(item.get("ip") or "").strip() for item in matching_hosts if item.get("ip")}
         for item in matching_hosts:
-            observed_ips.update(value for value in item.get("ip_candidates", []) if isinstance(value, str) and value)
+            if str(item.get("dhcp_mac") or "").strip().upper() != mac:
+                observed_ips.update(value for value in item.get("ip_candidates", []) if isinstance(value, str) and value)
         conflicted_macs = {str(item.get("mac") or "").strip().upper()
                            for item in report.get("mac_ip_conflicts", []) if isinstance(item, dict)}
-        ambiguous_ip = mac in conflicted_macs or any(item.get("mac_ip_conflict") for item in matching_hosts) or len(observed_ips) > 1
+        dhcp_identity_confirmed = any(str(item.get("dhcp_mac") or "").strip().upper() == mac for item in matching_hosts)
+        ambiguous_ip = (not dhcp_identity_confirmed and (mac in conflicted_macs or any(item.get("mac_ip_conflict") for item in matching_hosts))) or len(observed_ips) > 1
         # Persist the identity/name even if the active scan reports more than
         # one candidate IP. Never pick one implicitly; a later unique scan may
         # refresh the address. An explicit IP still has to match this scan.

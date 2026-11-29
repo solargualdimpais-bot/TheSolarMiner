@@ -313,7 +313,7 @@ def test_deye_ip_recovery_selects_only_the_ambiguous_mac_candidate_that_answers_
                        "model": "SUN-15K-SG05LP3-EU-SM2", "local_mac": mac}}
     monkeypatch.setattr(gateway.hardware_integrations, "load_config", lambda: config)
     monkeypatch.setattr(gateway.hardware_integrations, "save_config", lambda value: config.update(value))
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: {
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: {
         "hosts": [{"ip": "192.168.8.84", "mac": mac, "mac_ip_conflict": True,
                     "ip_candidates": ["192.168.8.84", "192.168.8.200"]}],
         "mac_ip_conflicts": [{"mac": mac, "ip_candidates": ["192.168.8.84", "192.168.8.200"]}],
@@ -347,7 +347,7 @@ def test_deye_ip_recovery_does_not_change_config_when_multiple_ambiguous_ips_ans
                        "model": "SUN-15K-SG05LP3-EU-SM2", "local_mac": mac}}
     monkeypatch.setattr(gateway.hardware_integrations, "load_config", lambda: config)
     monkeypatch.setattr(gateway.hardware_integrations, "save_config", lambda value: config.update(value))
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: {
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: {
         "hosts": [{"ip": "192.168.8.84", "mac": mac, "ip_candidates": ["192.168.8.84", "192.168.8.200"]}],
         "mac_ip_conflicts": [{"mac": mac, "ip_candidates": ["192.168.8.84", "192.168.8.200"]}],
     })
@@ -380,7 +380,7 @@ def test_shelly_registration_uses_authenticated_owner_and_sqlite_mac_identity(cl
         inventory = conn.execute("SELECT last_ip FROM gateway_device_inventory WHERE mac='AA:BB:CC:DD:EE:30'").fetchone()
         assert inventory["last_ip"] == "192.168.1.31"
     monkeypatch.setattr(gateway.hardware_integrations, "load_config", lambda: {})
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: {
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: {
         "networks": ["192.168.1.0/24"], "skipped_networks": [], "scanned_count": 254,
         "responsive_count": 1, "hosts": [{"ip": "192.168.1.31", "mac": "AA:BB:CC:DD:EE:30",
                     "hostname": "shelly-hall", "manufacturer": "Shelly", "model": "Plus 1PM"}],

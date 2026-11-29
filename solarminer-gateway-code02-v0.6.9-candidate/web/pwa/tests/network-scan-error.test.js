@@ -15,10 +15,12 @@ test("local network scan distinguishes a missing Gateway response from zero devi
   assert.match(implementation, /não recebeu resposta do Gateway/);
 });
 
-test("local network scan exposes repeated MAC conflicts and hides their IP save path", async () => {
+test("local network scan preserves each IP when a router or extender shares its MAC", async () => {
   const source = await readFile(new URL("../app.js", import.meta.url), "utf8");
-  assert.match(source, /MAC em vários IPs/);
-  assert.match(source, /IP ambíguo:/);
+  assert.match(source, /MAC partilhado · possível router\/extensor/);
+  assert.match(source, /host\.ip\|\|"—"/);
+  assert.match(source, /MAC partilhado · possível router\/extensor/);
+  assert.match(source, /client_mac/);
   assert.match(source, /conflicts\.has\(String\(host\.mac\)\.toUpperCase\(\)\)/);
   assert.match(source, /ambiguous_configured_mac_count/);
 });
@@ -27,6 +29,7 @@ test("local network scan shows signal counts so limited discovery can be diagnos
   const source = await readFile(new URL("../app.js", import.meta.url), "utf8");
   assert.match(source, /discovery_counts/);
   assert.match(source, /Sinais: ARP/);
-  assert.match(source, /anúncios .* TCP .* ping/);
-  assert.match(source, /ARP ativo em lotes com repetição/);
+  assert.match(source, /anúncios .* DHCP .* TCP .* ping .* Nmap/);
+  assert.match(source, /Nmap TCP\/UDP/);
+  assert.match(source, /DHCP passivo/);
 });

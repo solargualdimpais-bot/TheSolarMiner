@@ -948,7 +948,7 @@ def test_local_network_scan_matches_known_tuya_by_mac_and_updates_unique_ip_auto
                    "discovery_methods": ["tcp"]},
               ], "skipped_networks": [], "address_limit": 4096,
               "method": "bounded_tcp_probe_and_kernel_neighbor_table", "router_ips": []}
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: report)
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: report)
 
     scanned = client.post("/api/v1/network/scan", headers=headers, json={})
     assert scanned.status_code == 200, scanned.text
@@ -973,7 +973,7 @@ def test_network_device_detail_save_uses_mac_and_persists_name(client, monkeypat
     headers = {"Authorization": f"Bearer {owner_session(client)}"}
     report = {"hosts": [{"ip": "192.168.10.44", "mac": "AA:BB:CC:DD:EE:44",
                          "manufacturer": "Example", "model": "Bridge", "discovery_methods": ["arp_sweep"]}]}
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: report)
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: report)
     monkeypatch.setattr(gateway.hardware_integrations, "probe_tuya_lan_reachability",
                         lambda ip: {"state": "lan_reachable", "host": ip, "port": 6668, "latency_ms": 3.0})
 
@@ -1004,7 +1004,7 @@ def test_network_device_detail_save_never_updates_ambiguous_ip(client, monkeypat
         {"ip": "192.168.10.80", "mac": "AA:BB:CC:DD:EE:95"},
         {"ip": "192.168.10.200", "mac": "AA:BB:CC:DD:EE:95"},
     ]}
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: report)
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: report)
 
     response = client.post("/api/v1/network/devices/save", headers=headers,
                            json={"mac": "AA:BB:CC:DD:EE:95", "name": "Inversor", "device_type": "inverter"})
@@ -1024,7 +1024,7 @@ def test_network_device_detail_save_updates_matching_tuya_name_and_unique_local_
          "local_ip": "192.168.10.20"},
     ]}})
     report = {"hosts": [{"ip": "192.168.10.21", "mac": "AA:BB:CC:DD:EE:21"}]}
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: report)
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: report)
 
     response = client.post("/api/v1/network/devices/save", headers=headers,
                            json={"mac": "AA:BB:CC:DD:EE:21", "name": "Disjuntor oficina", "device_type": "tuya"})
@@ -1039,7 +1039,7 @@ def test_network_device_detail_save_updates_matching_tuya_name_and_unique_local_
 def test_network_device_save_syncs_and_auto_links_tuya_local_key_by_read_only_dps(client, monkeypatch, tmp_path):
     headers = {"Authorization": f"Bearer {owner_session(client)}"}
     monkeypatch.setattr(gateway.hardware_integrations, "_data_dir", lambda: tmp_path / "gateway-data")
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: {
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: {
         "hosts": [{"ip": "192.168.10.61", "mac": "AA:BB:CC:DD:EE:61", "manufacturer": "Tuya"}]})
     secret_key = "test-local-key-never-return-this"
     monkeypatch.setattr(gateway.hardware_integrations, "synchronize_tuya_devices", lambda config, **kwargs: {
@@ -1078,7 +1078,7 @@ def test_network_device_save_syncs_and_auto_links_tuya_local_key_by_read_only_dp
 def test_network_device_save_refuses_ambiguous_tuya_key_match(client, monkeypatch, tmp_path):
     headers = {"Authorization": f"Bearer {owner_session(client)}"}
     monkeypatch.setattr(gateway.hardware_integrations, "_data_dir", lambda: tmp_path / "gateway-data")
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: {
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: {
         "hosts": [{"ip": "192.168.10.62", "mac": "AA:BB:CC:DD:EE:62", "manufacturer": "Tuya"}]})
     monkeypatch.setattr(gateway.hardware_integrations, "synchronize_tuya_devices", lambda config, **kwargs: {
         "devices": [{"device_id": f"cloud-dimmer-{index}", "product_id": "two-gang-dimmer",
@@ -1113,7 +1113,7 @@ def test_local_network_apply_skips_mac_seen_at_multiple_ips(client, monkeypatch,
         {"ip": "192.168.10.21", "mac": "AA:BB:CC:DD:EE:21"},
         {"ip": "192.168.10.31", "mac": "AA:BB:CC:DD:EE:21"},
     ]}
-    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda: report)
+    monkeypatch.setattr(gateway.network_scanner, "scan_attached_networks", lambda *args, **kwargs: report)
 
     scanned = client.post("/api/v1/network/scan", headers=headers, json={})
     assert scanned.status_code == 200, scanned.text

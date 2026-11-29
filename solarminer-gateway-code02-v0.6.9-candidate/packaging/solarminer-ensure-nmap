@@ -1,0 +1,18 @@
+#!/bin/sh
+# Best-effort provisioning for the optional, bounded Nmap LAN fingerprint scan.
+set -u
+if command -v nmap >/dev/null 2>&1; then
+    exit 0
+fi
+if ! /usr/bin/timeout --signal=TERM 60 /usr/bin/apt-get update -qq; then
+    echo "SolarMiner: could not refresh APT indexes for Nmap; continuing with ARP, DHCP, mDNS, SSDP and TCP discovery." >&2
+    exit 0
+fi
+if ! /usr/bin/timeout --signal=TERM 50 /usr/bin/apt-get install -y -qq --no-install-recommends nmap; then
+    if command -v nmap >/dev/null 2>&1; then
+        exit 0
+    fi
+    echo "SolarMiner: Nmap installation failed; Gateway will start and network discovery will use its other methods." >&2
+    exit 0
+fi
+exit 0

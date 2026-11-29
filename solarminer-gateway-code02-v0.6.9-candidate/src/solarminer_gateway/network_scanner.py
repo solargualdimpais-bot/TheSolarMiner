@@ -13,6 +13,7 @@ import socket
 import struct
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ ARP_BATCH_SIZE = 64
 ARP_BATCH_SETTLE_SECONDS = 0.08
 ARP_SWEEP_ROUNDS = 2
 DISCOVERY_LISTEN_SECONDS = 1.25
+NMAP_TIMEOUT_SECONDS = 75
 SSDP_GROUP = "239.255.255.250"
 MDNS_GROUP = "224.0.0.251"
 MDNS_SERVICES = (
@@ -464,7 +466,153 @@ def _neighbor_macs(path: Path = Path("/proc/net/arp")) -> dict[str, str]:
     return result
 
 
-def scan_attached_networks() -> dict[str, Any]:
+def _dhcp_discovery(interface: str, listen_seconds: float = 1.25) -> dict[str, dict[str, str]]:
+    """Passively collect visible DHCP client broadcasts without injecting traffic."""
+    if not hasattr(socket, "AF_PACKET"):
+        return {}
+    found: dict[str, dict[str, str]] = {}
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+        sock.bind((interface, 0))
+        deadline = time.monotonic() + listen_seconds
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([sock], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                break
+            frame = sock.recv(4096)
+            if len(frame) < 14:
+                continue
+            offset = 14
+            ethertype = struct.unpack_from("!H", frame, 12)[0]
+            if ethertype == 0x8100 and len(frame) >= 18:
+                ethertype = struct.unpack_from("!H", frame, 16)[0]
+                offset = 18
+            if ethertype != 0x0800 or len(frame) < offset + 20:
+                continue
+            ip_header_len = (frame[offset] & 0x0F) * 4
+            if frame[offset + 9] != 17 or len(frame) < offset + ip_header_len + 8 + 240:
+                continue
+            udp = offset + ip_header_len
+            source_port, destination_port, udp_length = struct.unpack_from("!HHH", frame, udp)
+            if source_port not in (67, 68) or destination_port not in (67, 68) or udp_length < 248:
+                continue
+            bootp = udp + 8
+            if frame[bootp] != 1 or frame[bootp + 236:bootp + 240] != b"\x63\x82\x53\x63":
+                continue
+            client_mac = ":".join(f"{value:02X}" for value in frame[bootp + 28:bootp + 34])
+            options: dict[int, bytes] = {}
+            cursor = bootp + 240
+            end = min(udp + udp_length, len(frame))
+            while cursor < end:
+                code = frame[cursor]
+                cursor += 1
+                if code == 255:
+                    break
+                if code == 0 or cursor >= end:
+                    continue
+                length = frame[cursor]
+                cursor += 1
+                if cursor + length > end:
+                    break
+                options[code] = frame[cursor:cursor + length]
+                cursor += length
+            message_type = options.get(53, b"\x00")[0]
+            if message_type not in (1, 3, 8):
+                continue
+            requested = options.get(50, b"")
+            client_ip = socket.inet_ntoa(frame[bootp + 12:bootp + 16])
+            if client_ip == "0.0.0.0" and len(requested) == 4:
+                client_ip = socket.inet_ntoa(requested)
+            try:
+                if not ipaddress.IPv4Address(client_ip).is_private:
+                    continue
+            except ValueError:
+                continue
+            record = {"mac": client_mac, "message_type": {1: "discover", 3: "request", 8: "inform"}[message_type]}
+            if options.get(12):
+                record["hostname"] = options[12][:255].decode("ascii", errors="ignore")
+            if options.get(60):
+                record["vendor_class"] = options[60][:255].decode("ascii", errors="ignore")
+            found[client_ip] = record
+    except (OSError, ValueError, struct.error):
+        return found
+    finally:
+        if sock is not None:
+            sock.close()
+    return found
+
+
+def _nmap_scan(networks: list[str], timeout: int = NMAP_TIMEOUT_SECONDS) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Discover hosts and fingerprint common services on directly attached private LANs."""
+    if not networks:
+        return {}, None
+    command = ["nmap", "--privileged", "-n", "-T4", "--max-retries", "1", "--host-timeout", "12s",
+               "-sV", "--version-light", "-O", "--osscan-limit", "-F", "-sU", "--top-ports", "20",
+               "--script", "http-title,http-server-header,ssl-cert", "-oX", "-"]
+    command.extend(networks)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return {}, "nmap_timeout"
+    except OSError:
+        return {}, "nmap_unavailable"
+    if result.returncode not in (0, 1):
+        return {}, "nmap_failed"
+    try:
+        root = ET.fromstring(result.stdout or "")
+    except ET.ParseError:
+        return {}, "nmap_invalid_output"
+    found: dict[str, dict[str, Any]] = {}
+    for host_node in root.findall("host"):
+        status = host_node.find("status")
+        address_node = next((node for node in host_node.findall("address") if node.get("addrtype") == "ipv4"), None)
+        if status is None or status.get("state") != "up" or address_node is None:
+            continue
+        ip = address_node.get("addr", "")
+        try:
+            if not ipaddress.IPv4Address(ip).is_private:
+                continue
+        except ValueError:
+            continue
+        row: dict[str, Any] = {"open_ports": [], "service_details": {}, "discovery_methods": ["nmap"]}
+        mac_node = next((node for node in host_node.findall("address") if node.get("addrtype") == "mac"), None)
+        if mac_node is not None:
+            row["mac"] = mac_node.get("addr", "").upper()
+            row["manufacturer"] = mac_node.get("vendor") or _mac_vendor(row["mac"])
+            row["mac_source"] = "nmap_arp"
+        hostname = host_node.find("./hostnames/hostname")
+        if hostname is not None:
+            row["hostname"] = hostname.get("name")
+        services = []
+        for port in host_node.findall("./ports/port"):
+            state = port.find("state")
+            if state is None or state.get("state") != "open":
+                continue
+            try:
+                port_number = int(port.get("portid", ""))
+            except ValueError:
+                continue
+            row["open_ports"].append(port_number)
+            service = port.find("service")
+            if service is not None:
+                detail = {key: service.get(key) for key in ("name", "product", "version", "tunnel") if service.get(key)}
+                detail["protocol"] = port.get("protocol", "tcp")
+                if detail:
+                    services.append({"port": port_number, **detail})
+            for script in port.findall("script"):
+                services.append({"port": port_number, "protocol": port.get("protocol", "tcp"),
+                                 "name": script.get("id", "script"), "output": script.get("output", "")[:500]})
+        if services:
+            row["service_details"]["nmap_services"] = services
+        os_match = host_node.find("./os/osmatch")
+        if os_match is not None:
+            row["os_guess"] = os_match.get("name")
+        found[ip] = row
+    return found, None
+
+
+def scan_attached_networks(include_nmap: bool = False) -> dict[str, Any]:
     """Actively discover link-layer neighbors on directly attached private IPv4 LANs."""
     networks, interface_error = _attached_ipv4_networks()
     route_rows = []
@@ -493,12 +641,14 @@ def scan_attached_networks() -> dict[str, Any]:
             targets[ip] = item
 
     gateways = default_gateway_ips()
-    advertised: dict[str, dict[str, str]] = {}
+    advertised: dict[str, dict[str, Any]] = {}
+    dhcp_observations: dict[str, dict[str, str]] = {}
     for item in route_rows:
         for ip, detail in _ssdp_discovery(item["address"]).items():
             advertised.setdefault(ip, {}).update(detail)
         for ip, detail in _mdns_discovery(item["address"]).items():
             advertised.setdefault(ip, {}).update(detail)
+        dhcp_observations.update(_dhcp_discovery(item["interface"]))
     responding: dict[str, dict[str, Any]] = {}
     scan_warnings: list[str] = []
     active_arp_macs: dict[str, str] = {}
@@ -532,6 +682,8 @@ def scan_attached_networks() -> dict[str, Any]:
                 if (method == "ssdp" and any(key.startswith("ssdp_") for key in advertised[ip]))
                 or (method == "mdns" and any(key in advertised[ip] for key in ("hostname", "manufacturer", "model", "friendly_name", "mdns_name")))
             )
+    for ip in dhcp_observations:
+        responding.setdefault(ip, {"open_ports": [], "methods": []})["methods"].append("dhcp")
 
     # TCP and ICMP remain secondary signals for unusual hosts or systems without an
     # exposed ARP table. They no longer determine whether an ordinary LAN host exists.
@@ -561,18 +713,52 @@ def scan_attached_networks() -> dict[str, Any]:
             mac_by_ip[ip] = neighbor_mac
             response["methods"].append("arp_neighbor")
 
+    nmap_hosts: dict[str, dict[str, Any]] = {}
+    if include_nmap:
+        # Scan only the already-validated address budget and never include the
+        # Gateway's own interface address as a candidate endpoint.
+        nmap_hosts, nmap_error = _nmap_scan(list(targets))
+        if nmap_error:
+            scan_warnings.append(nmap_error)
+        for ip, nmap_host in nmap_hosts.items():
+            current = responding.setdefault(ip, {"open_ports": [], "methods": []})
+            current["open_ports"] = sorted(set(current.get("open_ports", [])) | set(nmap_host.get("open_ports", [])))
+            current["methods"].append("nmap")
+            if nmap_host.get("mac"):
+                mac_by_ip.setdefault(ip, nmap_host["mac"])
+            advertised.setdefault(ip, {}).update(nmap_host.get("service_details", {}))
+            for field in ("hostname", "manufacturer", "os_guess"):
+                if nmap_host.get(field):
+                    advertised[ip][field] = nmap_host[field]
     hosts = []
     for ip in sorted(responding, key=lambda value: int(ipaddress.IPv4Address(value))):
         iface = targets[ip]
         details = advertised.get(ip, {})
         mac = mac_by_ip.get(ip)
-        mac_source = "active_arp" if ip in active_arp_macs else "neighbor_table" if mac else None
-        hosts.append({"ip": ip, "mac": mac, "mac_source": mac_source, "hostname": details.get("hostname"),
+        mac_source = ("active_arp" if ip in active_arp_macs else "nmap_arp" if ip in nmap_hosts and nmap_hosts[ip].get("mac") else "neighbor_table" if mac else None)
+        dhcp = dhcp_observations.get(ip, {})
+        dhcp_mac = dhcp.get("mac")
+        nmap_mac = nmap_hosts.get(ip, {}).get("mac")
+        arp_mac = active_arp_macs.get(ip)
+        hosts.append({"ip": ip, "mac": mac or dhcp_mac, "client_mac": dhcp_mac,
+                      "arp_mac": arp_mac, "nmap_mac": nmap_mac,
+                      "nmap_vendor": nmap_hosts.get(ip, {}).get("manufacturer"),
+                      "mac_source": mac_source or ("dhcp_client_id" if dhcp.get("mac") else None),
+                      "dhcp_mac": dhcp.get("mac"), "dhcp_message_type": dhcp.get("message_type"),
+                      "dhcp_vendor_class": dhcp.get("vendor_class"),
+                      "hostname": details.get("hostname") or dhcp.get("hostname"),
                       "friendly_name": details.get("friendly_name"), "model": details.get("model"),
-                      "manufacturer": details.get("manufacturer") or _mac_vendor(mac),
+                      "manufacturer": details.get("manufacturer") or _mac_vendor(mac or dhcp_mac),
                       "interface": iface["interface"],
                       "network": iface["network"], "is_router": ip in gateways,
-                      "open_ports": responding[ip]["open_ports"],
+                      "open_ports": responding[ip]["open_ports"], "os_guess": details.get("os_guess"),
+                      "network_correlation": {"arp_mac": arp_mac, "nmap_mac": nmap_mac,
+                          "dhcp_client_mac": dhcp_mac,
+                          "arp_nmap_agree": bool(arp_mac and nmap_mac and arp_mac == nmap_mac),
+                          "dhcp_arp_agree": bool(arp_mac and dhcp_mac and arp_mac == dhcp_mac),
+                          "gateway_route_match": ip in gateways,
+                          "access_point_candidate": bool(ip in gateways or any(term in str(details.get(key, "")).lower() for key in ("ssdp_server", "ssdp_type", "ssdp_name") for term in ("router", "gateway", "accesspoint", "access point", "wireless"))),
+                          "mac_identity_note": "DHCP client MAC observed" if dhcp_mac else "MAC may belong to a router/extender" if mac else "MAC not observed"},
                       "service_details": details, "discovery_methods": sorted(set(responding[ip]["methods"]))})
     ips_by_mac: dict[str, list[str]] = {}
     for host in hosts:
@@ -580,28 +766,22 @@ def scan_attached_networks() -> dict[str, Any]:
             ips_by_mac.setdefault(host["mac"], []).append(host["ip"])
     mac_ip_conflicts = [{"mac": mac, "ips": ips}
                         for mac, ips in sorted(ips_by_mac.items()) if len(ips) > 1]
-    # Present one row per physical MAC. If live ARP says that MAC owns multiple
-    # addresses, preserve the candidates as an explicit conflict and leave its
-    # single-IP field empty so downstream persistence cannot pick one arbitrarily.
+    # Keep one candidate row per responding IP. A shared MAC can be a router or
+    # extender proxy and is not proof that those IPs are one physical endpoint.
     conflicted = {item["mac"]: item["ips"] for item in mac_ip_conflicts}
-    unique_hosts: list[dict[str, Any]] = []
-    seen_macs: set[str] = set()
     for host in hosts:
         mac = host.get("mac")
-        if not mac or mac not in conflicted:
-            unique_hosts.append(host)
-            continue
-        if mac in seen_macs:
-            continue
-        seen_macs.add(mac)
-        unique_hosts.append({**host, "ip": "", "ip_candidates": conflicted[mac], "mac_ip_conflict": True})
-    hosts = unique_hosts
+        if mac in conflicted:
+            host["mac_ip_conflict"] = True
+            host["mac_ip_shared"] = True
+            host["ip_candidates"] = conflicted[mac]
     scan_error = interface_error or ("no_eligible_private_ipv4_network" if not route_rows and not skipped else None)
     return {"networks": route_rows, "interface_addresses": networks,
             "scanned_count": len(targets), "responsive_count": len(hosts),
             "hosts": hosts, "skipped_networks": skipped, "address_limit": MAX_ADDRESSES,
             "discovery_counts": {"arp": len(active_arp_macs), "announcements": len(advertised),
+                                 "nmap": len(nmap_hosts), "dhcp": len(dhcp_observations),
                                  "tcp": len(tcp_response_ips), "icmp": len(icmp_response_ips)},
-            "method": "direct_ethernet_arp_tcp_icmp_ssdp_mdns", "router_ips": sorted(gateways),
+            "method": "direct_ethernet_arp_tcp_icmp_ssdp_mdns" + ("_nmap" if include_nmap else ""), "router_ips": sorted(gateways),
             "scan_error": scan_error, "scan_warnings": sorted(set(scan_warnings)),
             "mac_ip_conflicts": mac_ip_conflicts}

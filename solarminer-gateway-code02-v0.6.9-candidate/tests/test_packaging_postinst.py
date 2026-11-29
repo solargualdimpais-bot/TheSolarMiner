@@ -168,9 +168,9 @@ def test_openclaude_ollama_sdk_pin_matches_real_sdk_release_contract_test():
 
 def test_gateway_release_version_is_consistent_across_package_entrypoints():
     root = Path(__file__).parents[1]
-    assert "Version: 0.6.294" in (root / "packaging" / "control").read_text(encoding="utf-8")
-    assert 'PACKAGE_VERSION = "0.6.294"' in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
-    assert "TARGET_VERSION=0.6.294" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
+    assert "Version: 0.6.295" in (root / "packaging" / "control").read_text(encoding="utf-8")
+    assert 'PACKAGE_VERSION = "0.6.295"' in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
+    assert "TARGET_VERSION=0.6.295" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
 
 
 def test_debian_package_builder_sets_installed_size_and_release_verifies_it():

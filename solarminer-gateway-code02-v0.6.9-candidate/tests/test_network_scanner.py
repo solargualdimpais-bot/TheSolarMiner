@@ -122,7 +122,7 @@ def test_scan_reports_direct_arp_tcp_and_ping_without_scanning_gateway_address(m
     assert report["hosts"][2]["discovery_methods"] == ["icmp"]
     assert report["hosts"][3]["mac"] == "AA:BB:CC:DD:EE:05"
     assert report["mac_ip_conflicts"] == []
-    assert report["discovery_counts"] == {"arp": 2, "announcements": 0, "tcp": 1, "icmp": 1}
+    assert report["discovery_counts"] == {"arp": 2, "announcements": 0, "nmap": 0, "dhcp": 0, "tcp": 1, "icmp": 1}
 
 
 def test_scan_exposes_missing_interface_discovery(monkeypatch):
@@ -194,11 +194,11 @@ def test_scan_reports_one_mac_observed_on_multiple_ips(monkeypatch):
     report = network_scanner.scan_attached_networks()
 
     assert report["mac_ip_conflicts"] == [{"mac": "AA:BB:CC:DD:EE:33", "ips": ["192.168.10.3", "192.168.10.4"]}]
-    assert len(report["hosts"]) == 1
-    assert report["hosts"][0]["mac"] == "AA:BB:CC:DD:EE:33"
-    assert report["hosts"][0]["ip"] == ""
-    assert report["hosts"][0]["ip_candidates"] == ["192.168.10.3", "192.168.10.4"]
-    assert report["hosts"][0]["mac_ip_conflict"] is True
+    assert len(report["hosts"]) == 2
+    assert [host["ip"] for host in report["hosts"]] == ["192.168.10.3", "192.168.10.4"]
+    assert all(host["mac"] == "AA:BB:CC:DD:EE:33" for host in report["hosts"])
+    assert all(host["mac_ip_conflict"] and host["mac_ip_shared"] for host in report["hosts"])
+    assert all(host["ip_candidates"] == ["192.168.10.3", "192.168.10.4"] for host in report["hosts"])
 
 
 def test_interface_discovery_uses_ioctl_when_ip_returns_no_addresses(monkeypatch):
@@ -231,3 +231,62 @@ def test_large_networks_are_reported_as_skipped_without_materializing_all_hosts(
     report = network_scanner.scan_attached_networks()
     assert report["scanned_count"] == 0
     assert report["skipped_networks"] == ["10.0.0.0/8"]
+
+
+def test_nmap_parser_extracts_tcp_udp_http_and_os_fingerprints(monkeypatch):
+    import subprocess
+    xml = """<?xml version='1.0'?><nmaprun><host><status state='up'/>
+      <address addr='192.168.10.20' addrtype='ipv4'/>
+      <address addr='AA:BB:CC:DD:EE:20' addrtype='mac' vendor='Example Vendor'/>
+      <hostnames><hostname name='device.local'/></hostnames><ports>
+      <port protocol='tcp' portid='80'><state state='open'/><service name='http' product='Example' version='1.2'/>
+      <script id='http-title' output='Welcome'/></port>
+      <port protocol='udp' portid='5353'><state state='open'/><service name='mdns'/></port>
+      </ports><os><osmatch name='Linux 5.x' accuracy='95'/></os></host></nmaprun>"""
+    calls=[]
+    def run(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 0, stdout=xml, stderr='')
+    monkeypatch.setattr(network_scanner.subprocess, 'run', run)
+    hosts, error = network_scanner._nmap_scan(['192.168.10.0/24'])
+    assert error is None
+    assert hosts['192.168.10.20']['mac'] == 'AA:BB:CC:DD:EE:20'
+    assert hosts['192.168.10.20']['os_guess'] == 'Linux 5.x'
+    assert hosts['192.168.10.20']['open_ports'] == [80, 5353]
+    services=hosts['192.168.10.20']['service_details']['nmap_services']
+    assert any(item.get('output') == 'Welcome' for item in services)
+    assert '-sU' in calls[0][0] and '--script' in calls[0][0]
+    assert calls[0][1]['timeout'] == network_scanner.NMAP_TIMEOUT_SECONDS
+
+
+def test_full_scan_correlates_nmap_and_dhcp_by_each_private_ip(monkeypatch):
+    monkeypatch.setattr(network_scanner, "_attached_ipv4_networks", lambda: ([
+        {"interface": "eth0", "address": "192.168.10.2", "network": "192.168.10.0/29"},
+    ], None))
+    monkeypatch.setattr(network_scanner, "default_gateway_ips", lambda: {"192.168.10.1"})
+    monkeypatch.setattr(network_scanner, "_active_arp_sweep", lambda *_args: {
+        "192.168.10.3": "AA:BB:CC:DD:EE:33", "192.168.10.4": "AA:BB:CC:DD:EE:33"})
+    monkeypatch.setattr(network_scanner, "_ssdp_discovery", lambda _source: {})
+    monkeypatch.setattr(network_scanner, "_mdns_discovery", lambda _source: {})
+    monkeypatch.setattr(network_scanner, "_dhcp_discovery", lambda _interface: {
+        "192.168.10.3": {"mac": "AA:BB:CC:DD:EE:03", "message_type": "request", "hostname": "lamp"}})
+    monkeypatch.setattr(network_scanner, "_neighbor_macs", lambda: {})
+    monkeypatch.setattr(network_scanner, "_probe", lambda *_args: None)
+    monkeypatch.setattr(network_scanner, "_ping", lambda _ip: False)
+    nmap_targets=[]
+    def nmap(targets):
+        nmap_targets.extend(targets)
+        return {"192.168.10.5": {"mac": "AA:BB:CC:DD:EE:05", "open_ports": [80],
+            "service_details": {"nmap_services": [{"port": 80, "name": "http"}]}, "os_guess": "Linux"}}, None
+    monkeypatch.setattr(network_scanner, "_nmap_scan", nmap)
+
+    report = network_scanner.scan_attached_networks(include_nmap=True)
+    hosts = {host["ip"]: host for host in report["hosts"]}
+    assert set(nmap_targets) == {"192.168.10.1", "192.168.10.3", "192.168.10.4", "192.168.10.5", "192.168.10.6"}
+    assert hosts["192.168.10.3"]["mac"] == "AA:BB:CC:DD:EE:33"
+    assert hosts["192.168.10.3"]["client_mac"] == "AA:BB:CC:DD:EE:03"
+    assert hosts["192.168.10.3"]["network_correlation"]["dhcp_arp_agree"] is False
+    assert hosts["192.168.10.5"]["discovery_methods"] == ["nmap"]
+    assert hosts["192.168.10.5"]["os_guess"] == "Linux"
+    assert report["discovery_counts"]["dhcp"] == 1
+    assert report["discovery_counts"]["nmap"] == 1
