@@ -2,7 +2,7 @@
   "id": ".",
   "name": "The Solar Miner",
   "short_name": "Solar Miner",
-  "description": "The Solar Miner PWA v0.5.214: previsões solares 24/48 h recuperadas com cobertura explícita.",
+  "description": "The Solar Miner PWA v0.5.215: diagnóstico detalhado de descoberta LAN.",
   "lang": "pt-PT",
   "start_url": "./",
   "scope": "./",

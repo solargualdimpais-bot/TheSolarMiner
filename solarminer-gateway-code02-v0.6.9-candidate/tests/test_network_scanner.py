@@ -28,6 +28,52 @@ def test_arp_reply_parser_returns_sender_mac_and_ip():
         "192.168.10.5", "AA:BB:CC:DD:EE:FF")
 
 
+def test_active_arp_sweep_batches_and_retries_only_unanswered_targets(monkeypatch):
+    import socket
+
+    class FakeSocket:
+        def __init__(self):
+            self.attempts = {}
+            self.pending = []
+            self.closed = False
+
+        def bind(self, _address):
+            pass
+
+        def sendto(self, frame, _address):
+            ip = socket.inet_ntoa(frame[38:42])
+            self.attempts[ip] = self.attempts.get(ip, 0) + 1
+            if ip.endswith(".1") or (ip.endswith(".2") and self.attempts[ip] == 2):
+                self.pending.append(ip.encode("ascii"))
+
+        def recv(self, _size):
+            return self.pending.pop(0)
+
+        def close(self):
+            self.closed = True
+
+    fake = FakeSocket()
+    clock = [0.0]
+    monkeypatch.setattr(network_scanner.Path, "read_text", lambda *_args, **_kwargs: "02:11:22:33:44:55")
+    monkeypatch.setattr(network_scanner.socket, "AF_PACKET", 17, raising=False)
+    monkeypatch.setattr(network_scanner.socket, "socket", lambda *_args: fake)
+    monkeypatch.setattr(network_scanner.select, "select",
+                        lambda readers, _writers, _errors, timeout: ((readers, [], []) if fake.pending else (clock.__setitem__(0, clock[0] + timeout) or ([], [], []))))
+    monkeypatch.setattr(network_scanner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(network_scanner, "ARP_BATCH_SIZE", 1)
+    monkeypatch.setattr(network_scanner, "ARP_BATCH_SETTLE_SECONDS", 0.1)
+    monkeypatch.setattr(network_scanner, "ARP_SETTLE_SECONDS", 0.1)
+    monkeypatch.setattr(network_scanner, "_parse_arp_reply",
+                        lambda packet: (packet.decode("ascii"), "AA:BB:CC:DD:EE:01"))
+
+    found = network_scanner._active_arp_sweep(
+        "eth0", "192.168.10.2", ["192.168.10.1", "192.168.10.2", "192.168.10.3"])
+
+    assert found == {"192.168.10.1": "AA:BB:CC:DD:EE:01", "192.168.10.2": "AA:BB:CC:DD:EE:01"}
+    assert fake.attempts == {"192.168.10.1": 1, "192.168.10.2": 2, "192.168.10.3": 2}
+    assert fake.closed is True
+
+
 def test_mdns_parser_maps_local_hostname_and_manufacturer_to_ipv4():
     import struct
 
@@ -76,6 +122,7 @@ def test_scan_reports_direct_arp_tcp_and_ping_without_scanning_gateway_address(m
     assert report["hosts"][2]["discovery_methods"] == ["icmp"]
     assert report["hosts"][3]["mac"] == "AA:BB:CC:DD:EE:05"
     assert report["mac_ip_conflicts"] == []
+    assert report["discovery_counts"] == {"arp": 2, "announcements": 0, "tcp": 1, "icmp": 1}
 
 
 def test_scan_exposes_missing_interface_discovery(monkeypatch):

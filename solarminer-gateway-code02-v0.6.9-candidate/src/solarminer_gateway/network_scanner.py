@@ -24,6 +24,9 @@ WORKERS = 128
 TCP_PORTS = (80, 443, 22, 53, 8080)
 TCP_TIMEOUT_SECONDS = 0.12
 ARP_SETTLE_SECONDS = 1.0
+ARP_BATCH_SIZE = 64
+ARP_BATCH_SETTLE_SECONDS = 0.08
+ARP_SWEEP_ROUNDS = 2
 DISCOVERY_LISTEN_SECONDS = 1.25
 SSDP_GROUP = "239.255.255.250"
 MDNS_GROUP = "224.0.0.251"
@@ -190,7 +193,7 @@ def _parse_arp_reply(frame: bytes) -> tuple[str, str] | None:
 
 
 def _active_arp_sweep(interface: str, source_ip: str, targets: list[str]) -> dict[str, str]:
-    """Send real Ethernet ARP requests and collect replies on the selected NIC."""
+    """Discover live neighbors in paced batches, retrying only unanswered targets."""
     packet_family = getattr(socket, "AF_PACKET", None)
     if packet_family is None:
         raise OSError("raw_packet_socket_unavailable")
@@ -202,30 +205,47 @@ def _active_arp_sweep(interface: str, source_ip: str, targets: list[str]) -> dic
         sock.bind((interface, 0))
         sent = 0
         send_error: OSError | None = None
-        for ip in targets:
-            try:
-                sock.sendto(_build_arp_request(source_mac, source_ip, ip),
-                            (interface, socket.htons(0x0806)))
-                sent += 1
-            except OSError as exc:
-                send_error = exc
+        for attempt in range(ARP_SWEEP_ROUNDS):
+            pending = [ip for ip in targets if ip not in found]
+            if not pending:
+                break
+            for start in range(0, len(pending), ARP_BATCH_SIZE):
+                batch = pending[start:start + ARP_BATCH_SIZE]
+                for ip in batch:
+                    try:
+                        sock.sendto(_build_arp_request(source_mac, source_ip, ip),
+                                    (interface, socket.htons(0x0806)))
+                        sent += 1
+                    except OSError as exc:
+                        send_error = exc
+                # Give switches and low-power Wi-Fi clients a chance to answer
+                # before the next broadcast burst fills their receive queues.
+                batch_deadline = time.monotonic() + ARP_BATCH_SETTLE_SECONDS
+                _collect_arp_replies(sock, batch, found, batch_deadline)
+            settle = ARP_SETTLE_SECONDS if attempt == ARP_SWEEP_ROUNDS - 1 else ARP_BATCH_SETTLE_SECONDS
+            _collect_arp_replies(sock, targets, found, time.monotonic() + settle)
         if targets and not sent:
             raise OSError("active_arp_send_failed") from send_error
-        deadline = time.monotonic() + ARP_SETTLE_SECONDS
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([sock], [], [], min(0.1, deadline - time.monotonic()))
-            if not ready:
-                continue
-            try:
-                frame = sock.recv(2048)
-            except OSError:
-                break
-            reply = _parse_arp_reply(frame)
-            if reply and reply[0] in targets:
-                found[reply[0]] = reply[1]
     finally:
         sock.close()
     return found
+
+
+def _collect_arp_replies(sock: socket.socket, targets: list[str], found: dict[str, str],
+                         deadline: float) -> None:
+    """Drain ARP replies until a bounded deadline, retaining only requested IPs."""
+    target_set = set(targets)
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([sock], [], [], min(0.1, deadline - time.monotonic()))
+        if not ready:
+            continue
+        try:
+            frame = sock.recv(2048)
+        except OSError:
+            return
+        reply = _parse_arp_reply(frame)
+        if reply and reply[0] in target_set:
+            found[reply[0]] = reply[1]
 
 
 def _ssdp_discovery(source_ip: str) -> dict[str, dict[str, str]]:
@@ -482,6 +502,8 @@ def scan_attached_networks() -> dict[str, Any]:
     responding: dict[str, dict[str, Any]] = {}
     scan_warnings: list[str] = []
     active_arp_macs: dict[str, str] = {}
+    tcp_response_ips: set[str] = set()
+    icmp_response_ips: set[str] = set()
     for item in route_rows:
         ips = [ip for ip, target in targets.items() if target["interface"] == item["interface"]
                and target["network"] == item["network"]]
@@ -520,12 +542,15 @@ def scan_attached_networks() -> dict[str, Any]:
             hit = future.result()
             if hit:
                 ip, ports = hit
+                tcp_response_ips.add(ip)
                 responding[ip] = {"open_ports": ports, "methods": ["tcp"]}
 
         ping_futures = {executor.submit(_ping, ip): ip for ip in targets if ip not in responding}
         for future in concurrent.futures.as_completed(ping_futures):
             if future.result():
-                responding[ping_futures[future]] = {"open_ports": [], "methods": ["icmp"]}
+                ip = ping_futures[future]
+                icmp_response_ips.add(ip)
+                responding[ip] = {"open_ports": [], "methods": ["icmp"]}
 
     neighbor_macs = _neighbor_macs()
     for ip, response in responding.items():
@@ -575,6 +600,8 @@ def scan_attached_networks() -> dict[str, Any]:
     return {"networks": route_rows, "interface_addresses": networks,
             "scanned_count": len(targets), "responsive_count": len(hosts),
             "hosts": hosts, "skipped_networks": skipped, "address_limit": MAX_ADDRESSES,
+            "discovery_counts": {"arp": len(active_arp_macs), "announcements": len(advertised),
+                                 "tcp": len(tcp_response_ips), "icmp": len(icmp_response_ips)},
             "method": "direct_ethernet_arp_tcp_icmp_ssdp_mdns", "router_ips": sorted(gateways),
             "scan_error": scan_error, "scan_warnings": sorted(set(scan_warnings)),
             "mac_ip_conflicts": mac_ip_conflicts}

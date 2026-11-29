@@ -22,3 +22,11 @@ test("local network scan exposes repeated MAC conflicts and hides their IP save 
   assert.match(source, /conflicts\.has\(String\(host\.mac\)\.toUpperCase\(\)\)/);
   assert.match(source, /ambiguous_configured_mac_count/);
 });
+
+test("local network scan shows signal counts so limited discovery can be diagnosed", async () => {
+  const source = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  assert.match(source, /discovery_counts/);
+  assert.match(source, /Sinais: ARP/);
+  assert.match(source, /anúncios .* TCP .* ping/);
+  assert.match(source, /ARP ativo em lotes com repetição/);
+});
