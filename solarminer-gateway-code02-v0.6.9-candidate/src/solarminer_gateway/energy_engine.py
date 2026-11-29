@@ -1276,9 +1276,22 @@ def _stored_solar_horizon_forecast(conn: sqlite3.Connection) -> dict[str, Any] |
     row = conn.execute(f"SELECT forecast_json FROM {SOLAR_HORIZON_FORECAST_TABLE} ORDER BY local_date DESC LIMIT 1").fetchone()
     try:
         value = json.loads(row[0]) if row else None
-        return value if isinstance(value, dict) else None
+        return value if _solar_horizon_snapshot_is_valid(value) else None
     except (TypeError, json.JSONDecodeError):
         return None
+
+
+def _solar_horizon_snapshot_is_valid(value: Any) -> bool:
+    """Only treat a complete, finite 24/48-hour estimate as a saved snapshot."""
+    if not isinstance(value, dict) or value.get("state") != "ESTIMATED":
+        return False
+    if not isinstance(value.get("local_date"), str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value["local_date"]):
+        return False
+    for key in ("next_24h_kwh", "next_48h_kwh"):
+        amount = value.get(key)
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount < 0:
+            return False
+    return True
 
 
 def solar_horizon_snapshot_due(conn: sqlite3.Connection, as_of: datetime | None = None) -> bool:
@@ -1298,8 +1311,14 @@ def solar_horizon_snapshot_due(conn: sqlite3.Connection, as_of: datetime | None 
     site_tz = _site_timezone(weather)
     local_now = now.astimezone(site_tz)
     _ensure_solar_horizon_forecasts(conn)
-    if conn.execute(f"SELECT 1 FROM {SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date=?", (local_now.date().isoformat(),)).fetchone():
-        return False
+    existing = conn.execute(f"SELECT forecast_json FROM {SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date=?",
+                            (local_now.date().isoformat(),)).fetchone()
+    if existing:
+        try:
+            if _solar_horizon_snapshot_is_valid(json.loads(existing[0])):
+                return False
+        except (TypeError, json.JSONDecodeError):
+            pass
     sunset = _sunset_for_local_date(weather, local_now.date().isoformat(), site_tz)
     return sunset is not None and local_now >= sunset
 
@@ -1326,9 +1345,10 @@ def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str
     if existing:
         try:
             value = json.loads(existing[0])
-            return value if isinstance(value, dict) else stored
+            if _solar_horizon_snapshot_is_valid(value):
+                return value
         except (TypeError, json.JSONDecodeError):
-            return stored
+            pass
     sunset = _sunset_for_local_date(weather, local_date, site_tz)
     if sunset is None:
         return stored or {"state": "WAITING", "reason": "SUNSET_UNAVAILABLE", "local_date": local_date}
@@ -1377,9 +1397,12 @@ def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str
                 "next_48h_kwh": round(estimates[48], 2), "confidence": "LOW_PARTIAL" if partial else confidence,
                 "coverage_24h_percent": round(coverage[24] * 100), "coverage_48h_percent": round(coverage[48] * 100),
                 "method": "Open-Meteo hourly irradiance × configured PV capacity × learned performance ratio; uncovered intervals contribute zero"}
-    conn.execute(f"INSERT OR IGNORE INTO {SOLAR_HORIZON_FORECAST_TABLE}"
+    conn.execute(f"INSERT INTO {SOLAR_HORIZON_FORECAST_TABLE}"
                  "(local_date,calculated_at,sunset_at,next_24h_kwh,next_48h_kwh,confidence,forecast_json)"
-                 " VALUES(?,?,?,?,?,?,?)",
+                 " VALUES(?,?,?,?,?,?,?) ON CONFLICT(local_date) DO UPDATE SET "
+                 "calculated_at=excluded.calculated_at,sunset_at=excluded.sunset_at,"
+                 "next_24h_kwh=excluded.next_24h_kwh,next_48h_kwh=excluded.next_48h_kwh,"
+                 "confidence=excluded.confidence,forecast_json=excluded.forecast_json",
                  (local_date, calculated_at, snapshot["sunset_at"], snapshot["next_24h_kwh"], snapshot["next_48h_kwh"],
                   snapshot["confidence"], json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)))
     row = conn.execute(f"SELECT forecast_json FROM {SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date=?", (local_date,)).fetchone()

@@ -284,6 +284,63 @@ def test_solar_horizon_forecast_recovers_after_sunset_from_current_weather(monke
     assert result["coverage_48h_percent"] == 62
 
 
+def test_solar_horizon_forecast_replaces_incomplete_saved_snapshot_after_sunset(monkeypatch):
+    conn = database()
+    sunset = datetime.fromisoformat("2026-05-01T20:00:00+00:00")
+    now = sunset + timedelta(hours=3)
+    weather = {"state": "available", "solar_days": {"2026-05-01": {"sunset": "2026-05-01T20:00"}}}
+    energy_engine.save_config(conn, {"site_latitude": 38.7, "site_longitude": -9.1, "pv_capacity_kw": 9.0})
+    monkeypatch.setattr(energy_engine, "_solar_weather", lambda *_args: weather)
+    energy_engine._ensure_solar_horizon_forecasts(conn)
+    conn.execute(
+        f"INSERT INTO {energy_engine.SOLAR_HORIZON_FORECAST_TABLE} "
+        "(local_date,calculated_at,sunset_at,next_24h_kwh,next_48h_kwh,confidence,forecast_json) "
+        "VALUES(?,?,?,?,?,?,?)",
+        ("2026-05-01", "2026-05-01T20:05:00+00:00", "2026-05-01T20:00", 0, 0,
+         "NONE", json.dumps({"state": "WAITING", "reason": "FORECAST_DATA_UNAVAILABLE"})),
+    )
+    assert energy_engine.solar_horizon_snapshot_due(conn, as_of=now) is True
+    points = [{"observed_at": (now + timedelta(hours=hour)).isoformat(), "value": 0.75}
+              for hour in range(48)]
+
+    result = energy_engine._solar_horizon_forecast_snapshot(
+        conn, weather, points, "MEDIUM_INDICATIVE", as_of=now,
+        config={"site_latitude": 38.7, "site_longitude": -9.1, "pv_capacity_kw": 9.0})
+
+    assert result["state"] == "ESTIMATED"
+    assert result["next_24h_kwh"] == 18.0
+    assert result["next_48h_kwh"] == 36.0
+    assert conn.execute(f"SELECT COUNT(*) FROM {energy_engine.SOLAR_HORIZON_FORECAST_TABLE}").fetchone()[0] == 1
+    saved = energy_engine._stored_solar_horizon_forecast(conn)
+    assert saved["state"] == "ESTIMATED"
+    assert saved["next_48h_kwh"] == 36.0
+
+
+def test_missing_solar_horizon_forecast_is_retried_after_sunset(monkeypatch):
+    conn = database()
+    sunset = datetime.fromisoformat("2026-05-01T20:00:00+00:00")
+    now = sunset + timedelta(hours=2)
+    weather = {"state": "available", "solar_days": {"2026-05-01": {"sunset": "2026-05-01T20:00"}}}
+    config = {"site_latitude": 38.7, "site_longitude": -9.1, "pv_capacity_kw": 9.0}
+    energy_engine.save_config(conn, config)
+    monkeypatch.setattr(energy_engine, "_solar_weather", lambda *_args: weather)
+
+    first_attempt = energy_engine._solar_horizon_forecast_snapshot(
+        conn, weather, [], "LOW_INDICATIVE", as_of=now, config=config)
+    assert first_attempt["reason"] == "FORECAST_DATA_UNAVAILABLE"
+    assert conn.execute(f"SELECT COUNT(*) FROM {energy_engine.SOLAR_HORIZON_FORECAST_TABLE}").fetchone()[0] == 0
+    assert energy_engine.solar_horizon_snapshot_due(conn, as_of=now) is True
+
+    points = [{"observed_at": (now + timedelta(hours=hour)).isoformat(), "value": 0.5}
+              for hour in range(48)]
+    recovered = energy_engine._solar_horizon_forecast_snapshot(
+        conn, weather, points, "LOW_INDICATIVE", as_of=now, config=config)
+    assert recovered["state"] == "ESTIMATED"
+    assert recovered["next_24h_kwh"] == 12.0
+    assert recovered["next_48h_kwh"] == 24.0
+    assert energy_engine.solar_horizon_snapshot_due(conn, as_of=now) is False
+
+
 def test_solar_horizon_forecast_exposes_missing_location_capacity_and_weather_reasons():
     conn = database()
     assert energy_engine._solar_horizon_forecast_snapshot(
