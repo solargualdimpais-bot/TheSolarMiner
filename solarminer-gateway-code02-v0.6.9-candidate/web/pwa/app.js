@@ -4722,7 +4722,7 @@ function renderLocalNetworkResults(report){
     const matches=(host.matched_devices||[]).map(device=>`${esc(device.name)}${device.device_id?` · ${esc(device.device_id)}`:""}`).join("<br>")||"—";
     const conflict=host.mac&&conflicts.has(String(host.mac).toUpperCase());
     const stage=stageFor(host);
-    const methods=(host.discovery_methods||[]).map(method=>({arp_sweep:"ARP ativo · resposta capturada",tcp:"TCP",icmp:"Ping",ssdp:"SSDP/UPnP",mdns:"mDNS/Bonjour",dhcp:"DHCP passivo",nmap:"Nmap TCP/UDP",arp_neighbor:"Tabela de vizinhos · IP respondeu"}[method]||method)).join(", ")||";
+    const methods=(host.discovery_methods||[]).map(method=>({arp_sweep:"ARP ativo · resposta capturada",tcp:"TCP",icmp:"Ping",ssdp:"SSDP/UPnP",mdns:"mDNS/Bonjour",dhcp:"DHCP passivo",nmap:"Nmap TCP/UDP",arp_neighbor:"Tabela de vizinhos · IP respondeu"}[method]||method)).join(", ")||"\u2014";
     const ipLabel=`${esc(host.ip)}${host.is_router?' <span class="source-tag">Router</span>':host.network_correlation?.access_point_candidate?' <span class="source-tag">Possível AP/router</span>':''}`;
     const serviceSummary=(host.service_details?.nmap_services||[]).map(service=>`${service.port}/${service.protocol||"tcp"} ${service.name||""}${service.product?` ${service.product}`:""}${service.version?` ${service.version}`:""}${service.output?`: ${service.output}`:""}`).join(", ");
     const fingerprints=[host.os_guess,serviceSummary].filter(Boolean).join(" · ");
