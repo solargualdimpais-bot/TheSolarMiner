@@ -1295,7 +1295,7 @@ def _solar_horizon_snapshot_is_valid(value: Any) -> bool:
 
 
 def solar_horizon_snapshot_due(conn: sqlite3.Connection, as_of: datetime | None = None) -> bool:
-    """Check whether today's post-sunset solar horizon snapshot should be captured."""
+    """Capture an absent snapshot immediately, then refresh it at the daily sunset."""
     config = get_config(conn)
     configured_strings = config.get("pv_strings") if isinstance(config.get("pv_strings"), list) else []
     configured_capacity = config.get("pv_capacity_kw")
@@ -1311,16 +1311,26 @@ def solar_horizon_snapshot_due(conn: sqlite3.Connection, as_of: datetime | None 
     site_tz = _site_timezone(weather)
     local_now = now.astimezone(site_tz)
     _ensure_solar_horizon_forecasts(conn)
+    sunset = _sunset_for_local_date(weather, local_now.date().isoformat(), site_tz)
+    if sunset is None:
+        return False
     existing = conn.execute(f"SELECT forecast_json FROM {SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date=?",
                             (local_now.date().isoformat(),)).fetchone()
     if existing:
         try:
-            if _solar_horizon_snapshot_is_valid(json.loads(existing[0])):
-                return False
+            value = json.loads(existing[0])
+            if _solar_horizon_snapshot_is_valid(value):
+                if local_now < sunset:
+                    return False
+                calculated = _parse_utc(value.get("calculated_at"))
+                if calculated is None or calculated >= sunset.astimezone(timezone.utc):
+                    return False
         except (TypeError, json.JSONDecodeError):
             pass
-    sunset = _sunset_for_local_date(weather, local_now.date().isoformat(), site_tz)
-    return sunset is not None and local_now >= sunset
+    # A prior day's valid snapshot remains visible until today's sunset. If
+    # there is no usable snapshot at all, recover immediately using the next
+    # sunset's forecast window instead of leaving the PWA blank for a day.
+    return _stored_solar_horizon_forecast(conn) is None or local_now >= sunset
 
 
 def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str, Any] | None,
@@ -1342,19 +1352,25 @@ def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str
     local_now = now.astimezone(site_tz)
     local_date = local_now.date().isoformat()
     existing = conn.execute(f"SELECT forecast_json FROM {SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date=?", (local_date,)).fetchone()
+    sunset = _sunset_for_local_date(weather, local_date, site_tz)
+    if sunset is None:
+        return stored or {"state": "WAITING", "reason": "SUNSET_UNAVAILABLE", "local_date": local_date}
     if existing:
         try:
             value = json.loads(existing[0])
             if _solar_horizon_snapshot_is_valid(value):
-                return value
+                # A fallback made before sunset is useful immediately, but the
+                # normal sunset capture should replace it later that day.
+                calculated = _parse_utc(value.get("calculated_at"))
+                if local_now < sunset or calculated is None or calculated >= sunset.astimezone(timezone.utc):
+                    return value
         except (TypeError, json.JSONDecodeError):
             pass
-    sunset = _sunset_for_local_date(weather, local_date, site_tz)
-    if sunset is None:
-        return stored or {"state": "WAITING", "reason": "SUNSET_UNAVAILABLE", "local_date": local_date}
     if local_now < sunset:
-        return stored or {"state": "WAITING", "reason": "WAITING_FOR_SUNSET", "local_date": local_date,
-                          "sunset_at": sunset.isoformat(timespec="minutes")}
+        # If a valid previous snapshot exists, keep showing it until the
+        # scheduled refresh. Only generate early when the forecast is absent.
+        if stored is not None:
+            return stored
 
     points: list[tuple[datetime, float]] = []
     for item in solar_expected_points:
@@ -1367,7 +1383,7 @@ def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str
     # If the scheduled sunset capture was missed, recover from now using the
     # forecast still available from Open-Meteo instead of waiting another day.
     # On-time captures retain the intended sunset-anchored 24/48-hour windows.
-    late_capture = (now - sunset_utc).total_seconds() > 30 * 60
+    late_capture = local_now >= sunset and (now - sunset_utc).total_seconds() > 30 * 60
     forecast_start_utc = now if late_capture else sunset_utc
     estimates = {}
     coverage = {}
@@ -1393,6 +1409,8 @@ def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str
     snapshot = {"state": "ESTIMATED", "local_date": local_date, "sunset_at": sunset.isoformat(timespec="minutes"),
                 "forecast_start_at": forecast_start_utc.isoformat(timespec="minutes"),
                 "late_capture_recovery": late_capture,
+                "capture_reason": "missing_snapshot_recovery" if local_now < sunset else
+                                  "missed_sunset_recovery" if late_capture else "sunset_capture",
                 "calculated_at": calculated_at, "next_24h_kwh": round(estimates[24], 2),
                 "next_48h_kwh": round(estimates[48], 2), "confidence": "LOW_PARTIAL" if partial else confidence,
                 "coverage_24h_percent": round(coverage[24] * 100), "coverage_48h_percent": round(coverage[48] * 100),

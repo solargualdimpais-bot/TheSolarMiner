@@ -39,6 +39,8 @@ test("Owner PWA uses Gateway readings and keeps equipment associations available
   assert.match(app, /Estimativa parcial e conservadora/);
   assert.match(app, /cobertura: 24 h/);
   assert.match(app, /Recuperada após o pôr do sol/);
+  assert.match(app, /capture_reason==="missing_snapshot_recovery"/);
+  assert.match(app, /será renovada no pôr do sol/);
   assert.match(app, /próxima atualização no próximo pôr do sol/);
   assert.match(app, /Previsão do dia comparada com a produção medida/);
   assert.match(app, /data-engine-history-day="-1"/);

@@ -2,7 +2,7 @@
   "id": ".",
   "name": "The Solar Miner",
   "short_name": "Solar Miner",
-  "description": "The Solar Miner PWA v0.5.215: diagnóstico detalhado de descoberta LAN.",
+  "description": "The Solar Miner PWA v0.5.216: recuperação visível das previsões solares.",
   "lang": "pt-PT",
   "start_url": "./",
   "scope": "./",
