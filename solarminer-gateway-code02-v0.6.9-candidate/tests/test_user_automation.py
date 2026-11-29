@@ -75,7 +75,13 @@ def test_validate_rule_accepts_many_actions_and_rejects_unsupported_actions():
 
     payload = valid_rule()
     payload["actions"][0]["operation"] = "toggle"
-    with pytest.raises(ValueError, match="automation_action_unsupported"):
+    payload["actions"][0].pop("on")
+    assert user_automation.validate_rule(payload)["actions"][0]["operation"] == "toggle"
+
+    payload = valid_rule(actions=[{"target_type": "tuya", "operation": "setting", "device_id": "device-2", "code": "brightness_1", "value": 75}])
+    assert user_automation.validate_rule(payload)["actions"][0]["value"] == 75
+    payload["actions"][0]["value"] = 75.5
+    with pytest.raises(ValueError, match="automation_tuya_setting_action_invalid"):
         user_automation.validate_rule(payload)
 
 

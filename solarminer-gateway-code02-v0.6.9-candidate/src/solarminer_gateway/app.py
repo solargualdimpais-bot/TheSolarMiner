@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.293"
+PACKAGE_VERSION = "0.6.294"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -1962,8 +1962,39 @@ def _user_automation_capabilities() -> dict[str, Any]:
                 if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", code):
                     continue
                 targets.append({"id": f"tuya|{device_id}|{code}", "type": "tuya", "device_id": device_id,
+                    "device_name": str(device.get("name") or device_id)[:120], "control_name": str(spec.get("name") or code)[:100],
                     "code": code, "label": f"Tuya · {device.get('name') or device_id} · {spec.get('name') or code}",
-                    "operations": ["switch"]})
+                    "value_type": "boolean", "operations": ["switch", "toggle"]})
+            for spec in device.get("functions", []):
+                if not isinstance(spec, dict) or not isinstance(spec.get("code"), str):
+                    continue
+                code, kind = spec["code"], str(spec.get("type") or "").lower()
+                semantic = " ".join(str(spec.get(key) or "") for key in ("code", "name", "desc")).casefold()
+                if not re.search(r"brightness|bright.?value|level|count.?down|timer|mode", semantic):
+                    continue
+                values = spec.get("values") or {}
+                if isinstance(values, str):
+                    try: values = json.loads(values)
+                    except json.JSONDecodeError: values = {}
+                values = values if isinstance(values, dict) else {}
+                if kind in {"integer", "int", "number", "value"}:
+                    minimum, maximum = values.get("min"), values.get("max")
+                    step = values.get("step", 1)
+                    if (isinstance(minimum, bool) or not isinstance(minimum, int) or
+                            isinstance(maximum, bool) or not isinstance(maximum, int) or maximum <= minimum or
+                            isinstance(step, bool) or not isinstance(step, int) or step < 1):
+                        continue
+                    value_type = "number"
+                elif kind == "enum" and isinstance(values.get("range"), list) and values["range"]:
+                    value_type = "enum"
+                else:
+                    continue
+                targets.append({"id": f"tuya-setting|{device_id}|{code}", "type": "tuya", "device_id": device_id,
+                    "device_name": str(device.get("name") or device_id)[:120], "control_name": str(spec.get("name") or code)[:100],
+                    "code": code, "label": f"Tuya · {device.get('name') or device_id} · {spec.get('name') or code}",
+                    "value_type": value_type, "minimum": values.get("min"), "maximum": values.get("max"),
+                    "step": step if kind in {"integer", "int", "number", "value"} else 1, "scale": values.get("scale", 0), "unit": str(values.get("unit") or "")[:24], "range": values.get("range", []),
+                    "operations": ["setting"]})
     with db() as conn:
         rows = conn.execute("SELECT device_id,name,model,generation,device_type,capabilities_json FROM shelly_devices WHERE enabled=1 ORDER BY name").fetchall()
     for row in rows:
@@ -1972,7 +2003,8 @@ def _user_automation_capabilities() -> dict[str, Any]:
             continue
         device_id = str(row["device_id"])
         targets.append({"id": f"shelly|{device_id}|0", "type": "shelly", "device_id": device_id,
-                        "channel": 0, "label": f"Shelly · {row['name']} · canal 1", "operations": ["switch"]})
+                        "device_name": str(row["name"] or device_id)[:120], "control_name": "Interruptor",
+                        "channel": 0, "label": f"Shelly · {row['name']} · canal 1", "operations": ["switch", "toggle"]})
         try:
             caps = json.loads(row["capabilities_json"] or "[]")
         except (TypeError, json.JSONDecodeError):
@@ -1980,6 +2012,7 @@ def _user_automation_capabilities() -> dict[str, Any]:
         identity = " ".join([str(row["model"] or ""), *[str(item) for item in caps if isinstance(item, str)]]).casefold()
         if any(token in identity for token in ("dimmer", "brightness", "light", "rgb", "cct")):
             targets.append({"id": f"shelly-light|{device_id}|light|0", "type": "shelly_light", "device_id": device_id,
+                            "device_name": str(row["name"] or device_id)[:120], "control_name": "Brilho",
                             "component": "light", "channel": 0,
                             "label": f"Shelly · {row['name']} · luminosidade", "operations": ["brightness"]})
     try:
@@ -2008,10 +2041,23 @@ def _execute_user_automation_action(action: dict[str, Any]) -> dict[str, Any]:
                 "enabled": action["enabled"]}
     if action["target_type"] == "tuya":
         config = hardware_integrations.load_config().get("tuya", {})
+        if action["operation"] == "setting":
+            result = _smart_device_engine_command("tuya", action["device_id"],
+                lambda: hardware_integrations.control_tuya_setting(config, action["device_id"], action["code"], action["value"]))
+            return {"command_confirmed": bool(result.get("command_accepted")), "code": action["code"],
+                    "requested_value": action["value"], "transport": "tuya_lan"}
+        on = action.get("on")
+        if action["operation"] == "toggle":
+            status = _smart_engine_device_view("tuya", action["device_id"]).get("status", [])
+            entry = next((item for item in status if isinstance(item, dict) and item.get("code") == action["code"]), None) if isinstance(status, list) else None
+            current = entry.get("value") if isinstance(entry, dict) else None
+            if not isinstance(current, bool):
+                raise RuntimeError("automation_toggle_state_unavailable")
+            on = not current
         result = _smart_device_engine_command("tuya", action["device_id"],
-            lambda: hardware_integrations.control_tuya_switch(config, action["device_id"], action["on"], code=action["code"]))
+            lambda: hardware_integrations.control_tuya_switch(config, action["device_id"], on, code=action["code"]))
         return {"command_confirmed": bool(result.get("state_confirmed")),
-                "requested_on": action["on"], "observed_on": result.get("observed_state"),
+                "requested_on": on, "observed_on": result.get("observed_state"),
                 "transport": "tuya_lan"}
     with db() as conn:
         row = conn.execute("SELECT * FROM shelly_devices WHERE device_id=? AND enabled=1", (action["device_id"],)).fetchone()
@@ -2020,12 +2066,20 @@ def _execute_user_automation_action(action: dict[str, Any]) -> dict[str, Any]:
     device = dict(row)
     credentials = shelly_credentials.open_credentials(DATA_DIR, device.get("auth_ciphertext"))
     host = hardware_integrations._private_ip(device.get("host"))
-    if action["operation"] == "switch":
+    if action["operation"] in {"switch", "toggle"}:
+        on = action.get("on")
+        if action["operation"] == "toggle":
+            status = _smart_engine_device_view("shelly", action["device_id"]).get("status", {})
+            component = status.get(f"switch:{action['channel']}") if isinstance(status, dict) else None
+            current = component.get("output") if isinstance(component, dict) else None
+            if not isinstance(current, bool):
+                raise RuntimeError("automation_toggle_state_unavailable")
+            on = not current
         result = _smart_device_engine_command("shelly", action["device_id"], lambda: hardware_integrations.shelly_integration.control_switch(host, int(device.get("generation") or 0),
-            action["channel"], action["on"], username=str(credentials.get("username") or ""),
+            action["channel"], on, username=str(credentials.get("username") or ""),
             password=str(credentials.get("password") or "")))
         return {"command_confirmed": result.get("command_state") == "CONFIRMED",
-                "requested_on": action["on"], "observed_on": result.get("observed_on"), "transport": "shelly_lan"}
+                "requested_on": on, "observed_on": result.get("observed_on"), "transport": "shelly_lan"}
     result = _smart_device_engine_command("shelly", action["device_id"], lambda: hardware_integrations.shelly_integration.control_light(host, int(device.get("generation") or 0),
         action["component"], action["channel"], brightness=action["percent"],
         username=str(credentials.get("username") or ""), password=str(credentials.get("password") or "")))
@@ -4252,6 +4306,7 @@ def _validate_user_automation_capability(rule: dict[str, Any]) -> None:
             continue
         expected_type = "tuya" if action["target_type"] == "tuya" else "shelly_light" if action["operation"] == "brightness" else "shelly"
         if not any(item["type"] == expected_type and item["device_id"] == action["device_id"]
+                   and action["operation"] in item.get("operations", [])
                    and (item.get("code") == action.get("code") if expected_type == "tuya" else
                         item.get("channel") == action.get("channel") and
                         (expected_type != "shelly_light" or item.get("component") == action.get("component")))

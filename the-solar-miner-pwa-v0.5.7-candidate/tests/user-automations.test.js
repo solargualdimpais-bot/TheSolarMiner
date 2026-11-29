@@ -40,7 +40,7 @@ test("local engine rejects stale Tuya inputs and dispatches explicit, bounded ac
   assert.match(backend, /asyncio\.sleep\(1\)/);
   assert.match(backend, /pending_action_payload/);
   assert.match(backend, /retry_after/);
-  assert.match(backend, /control_tuya_switch\(config, action\["device_id"\], action\["on"\]/);
+  assert.match(backend, /control_tuya_switch\(config, action\["device_id"\], on, code=action\["code"\]\)/);
   assert.match(backend, /control_switch\(host, int\(device\.get\("generation"\) or 0\)/);
 });
 
@@ -105,6 +105,24 @@ test("automation Then section opens a selectable action menu and previews choice
   assert.match(app, /As escolhas ainda não guardam nem executam automatismos/);
 });
 
+test("automation device flow lists unique devices, then product-specific functions and typed controls", () => {
+  assert.match(app, /const targets=state\.userAutomations\?\.capabilities\?\.targets\|\|\[\],meta=favoriteMeta\(\),byId=new Map\(\)/);
+  assert.match(app, /for\(const target of targets\)/);
+  assert.match(app, /automation-filter-pills/);
+  assert.match(app, /action-room:/);
+  assert.match(app, /action-type:/);
+  assert.match(app, /action-device-targets/);
+  assert.match(app, /action-target:/);
+  assert.match(app, /Reverter estado/);
+  assert.match(app, /data-action-brightness/);
+  assert.match(app, /operation:"setting"/);
+  assert.match(app, /operation:item\.operation==="toggle"\?"toggle":"switch"/);
+  assert.match(app, /operation:"brightness",device_id:item\.device_id,component:item\.component,channel:item\.channel,percent:item\.percent/);
+  assert.match(app, /operation:"setting",device_id:item\.device_id,code:item\.code,value:item\.value/);
+  assert.match(app, /automation-icon-add/);
+  assert.match(backend, /"operations": \["switch", "toggle"\]/);
+});
+
 test("status-device selector filters favorites, configured divisions, then all devices without manufacturer tabs", () => {
   assert.match(app, /automation-filter-pills" aria-label="Filtrar dispositivos"/);
   assert.match(app, /allButton\("favorites","Favoritos"\)/);
@@ -116,7 +134,7 @@ test("status-device selector filters favorites, configured divisions, then all d
 });
 
 test("static cache is versioned for the current Owner admin release", () => {
-  assert.match(worker, /the-solar-miner-static-v0\.5\.217-automation-rules-sequences/);
+  assert.match(worker, /the-solar-miner-static-v0\.5\.218-automation-device-actions/);
 });
 
 test("Agenda trigger opens navigable time, sunrise, sunset, and repeat controls without a city selector", () => {

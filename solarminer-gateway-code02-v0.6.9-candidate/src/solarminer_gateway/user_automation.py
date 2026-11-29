@@ -119,17 +119,26 @@ def validate_rule(payload: Any) -> dict[str, Any]:
             continue
         target_kind = action.get("target_type")
         operation = action.get("operation")
-        if target_kind == "tuya" and operation == "switch":
-            allowed = {"target_type", "operation", "device_id", "code", "on"}
+        if target_kind == "tuya" and operation in {"switch", "toggle"}:
+            allowed = {"target_type", "operation", "device_id", "code", "on"} if operation == "switch" else {"target_type", "operation", "device_id", "code"}
             if set(action) != allowed or not isinstance(action.get("device_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", action["device_id"]):
                 raise ValueError("automation_tuya_action_invalid")
-            if not isinstance(action.get("code"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", action["code"]) or not isinstance(action.get("on"), bool):
+            if (not isinstance(action.get("code"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", action["code"]) or
+                    (operation == "switch" and not isinstance(action.get("on"), bool))):
                 raise ValueError("automation_tuya_action_invalid")
-        elif target_kind == "shelly" and operation == "switch":
-            allowed = {"target_type", "operation", "device_id", "channel", "on"}
+        elif target_kind == "tuya" and operation == "setting":
+            allowed = {"target_type", "operation", "device_id", "code", "value"}
+            value = action.get("value")
+            if (set(action) != allowed or not isinstance(action.get("device_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", action["device_id"]) or
+                    not isinstance(action.get("code"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", action["code"]) or
+                    not isinstance(value, (str, int, bool)) or isinstance(value, float)):
+                raise ValueError("automation_tuya_setting_action_invalid")
+        elif target_kind == "shelly" and operation in {"switch", "toggle"}:
+            allowed = {"target_type", "operation", "device_id", "channel", "on"} if operation == "switch" else {"target_type", "operation", "device_id", "channel"}
             if set(action) != allowed or not isinstance(action.get("device_id"), str) or not re.fullmatch(r"shelly:[A-Za-z0-9:_-]{1,128}", action["device_id"]):
                 raise ValueError("automation_shelly_action_invalid")
-            if isinstance(action.get("channel"), bool) or not isinstance(action.get("channel"), int) or not 0 <= action["channel"] <= 31 or not isinstance(action.get("on"), bool):
+            if (isinstance(action.get("channel"), bool) or not isinstance(action.get("channel"), int) or not 0 <= action["channel"] <= 31 or
+                    (operation == "switch" and not isinstance(action.get("on"), bool))):
                 raise ValueError("automation_shelly_action_invalid")
         elif target_kind == "shelly" and operation == "brightness":
             allowed = {"target_type", "operation", "device_id", "component", "channel", "percent"}
