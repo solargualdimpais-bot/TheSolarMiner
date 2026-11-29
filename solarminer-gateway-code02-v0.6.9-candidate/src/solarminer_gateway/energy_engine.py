@@ -1344,37 +1344,44 @@ def _solar_horizon_forecast_snapshot(conn: sqlite3.Connection, weather: dict[str
             points.append((stamp, float(value)))
     points.sort(key=lambda item: item[0])
     sunset_utc = sunset.astimezone(timezone.utc)
+    # If the scheduled sunset capture was missed, recover from now using the
+    # forecast still available from Open-Meteo instead of waiting another day.
+    # On-time captures retain the intended sunset-anchored 24/48-hour windows.
+    late_capture = (now - sunset_utc).total_seconds() > 30 * 60
+    forecast_start_utc = now if late_capture else sunset_utc
     estimates = {}
     coverage = {}
     for hours in (24, 48):
-        end = sunset_utc + timedelta(hours=hours)
+        end = forecast_start_utc + timedelta(hours=hours)
         energy = 0.0
         covered_hours = 0.0
         for stamp, power_kw in points:
             interval_end = stamp + timedelta(hours=1)
-            overlap = max(0.0, (min(end, interval_end) - max(sunset_utc, stamp)).total_seconds() / 3600)
+            overlap = max(0.0, (min(end, interval_end) - max(forecast_start_utc, stamp)).total_seconds() / 3600)
             if overlap:
                 energy += power_kw * overlap
                 covered_hours += overlap
         coverage[hours] = min(1.0, covered_hours / hours)
         estimates[hours] = energy
-    # Do not freeze an incomplete weather horizon; retry on the next background cycle.
-    if coverage[24] < 0.95 or coverage[48] < 0.95:
-        return stored or {"state": "WAITING", "reason": "FORECAST_COVERAGE_INSUFFICIENT",
+    if coverage[24] <= 0 or coverage[48] <= 0:
+        return stored or {"state": "WAITING", "reason": "FORECAST_DATA_UNAVAILABLE",
                           "local_date": local_date, "sunset_at": sunset.isoformat(timespec="minutes"),
                           "coverage_24h_percent": round(coverage[24] * 100),
                           "coverage_48h_percent": round(coverage[48] * 100)}
+    partial = coverage[24] < 0.95 or coverage[48] < 0.95
     calculated_at = now.isoformat(timespec="seconds")
     snapshot = {"state": "ESTIMATED", "local_date": local_date, "sunset_at": sunset.isoformat(timespec="minutes"),
+                "forecast_start_at": forecast_start_utc.isoformat(timespec="minutes"),
+                "late_capture_recovery": late_capture,
                 "calculated_at": calculated_at, "next_24h_kwh": round(estimates[24], 2),
-                "next_48h_kwh": round(estimates[48], 2), "confidence": confidence,
+                "next_48h_kwh": round(estimates[48], 2), "confidence": "LOW_PARTIAL" if partial else confidence,
                 "coverage_24h_percent": round(coverage[24] * 100), "coverage_48h_percent": round(coverage[48] * 100),
-                "method": "Open-Meteo hourly irradiance × configured PV capacity × learned performance ratio; integrated from local sunset"}
+                "method": "Open-Meteo hourly irradiance × configured PV capacity × learned performance ratio; uncovered intervals contribute zero"}
     conn.execute(f"INSERT OR IGNORE INTO {SOLAR_HORIZON_FORECAST_TABLE}"
                  "(local_date,calculated_at,sunset_at,next_24h_kwh,next_48h_kwh,confidence,forecast_json)"
                  " VALUES(?,?,?,?,?,?,?)",
                  (local_date, calculated_at, snapshot["sunset_at"], snapshot["next_24h_kwh"], snapshot["next_48h_kwh"],
-                  confidence, json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)))
+                  snapshot["confidence"], json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)))
     row = conn.execute(f"SELECT forecast_json FROM {SOLAR_HORIZON_FORECAST_TABLE} WHERE local_date=?", (local_date,)).fetchone()
     try:
         value = json.loads(row[0]) if row else snapshot
