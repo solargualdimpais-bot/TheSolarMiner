@@ -185,6 +185,18 @@ def test_openclaude_ollama_sdk_pin_matches_real_sdk_release_contract_test():
     assert "observedRequest?.body?.model" in contract_test.read_text(encoding="utf-8")
 
 
+def test_scheduled_analysis_context_policy_is_installed_with_the_mcp_server():
+    root = Path(__file__).parents[1]
+    build = (root / "packaging" / "build-deb.sh").read_text(encoding="utf-8")
+    workflow = (root.parent / ".github" / "workflows" / "gateway-release.yml").read_text(encoding="utf-8")
+    policy = root / "tools" / "solarminer_intelligence_mcp" / "scheduled-analysis-policy.mjs"
+
+    assert policy.is_file()
+    assert 'cp "$ROOT/tools/solarminer_intelligence_mcp/scheduled-analysis-policy.mjs" "$STAGE/usr/share/solarminer/intelligence-mcp/scheduled-analysis-policy.mjs"' in build
+    assert 'chmod 0644 "$STAGE/usr/share/solarminer/intelligence-mcp/scheduled-analysis-policy.mjs"' in build
+    assert '"$VERIFY_ROOT/usr/share/solarminer/intelligence-mcp/scheduled-analysis-policy.mjs"' in workflow
+
+
 def test_gateway_release_version_is_consistent_across_package_entrypoints():
     root = Path(__file__).parents[1]
     assert "Version: 0.6.298" in (root / "packaging" / "control").read_text(encoding="utf-8")

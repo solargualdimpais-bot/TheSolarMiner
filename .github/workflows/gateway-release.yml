@@ -166,7 +166,7 @@ jobs:
           install -m 0755 /usr/bin/true "$VERIFY_ROOT/usr/bin/test"
           install -m 0755 /usr/bin/env "$VERIFY_ROOT/usr/bin/env"
           install -m 0755 /usr/bin/true "$VERIFY_ROOT/opt/solarminer/intelligence/node-v24.22.1/bin/node"
-          touch "$VERIFY_ROOT/etc/solarminer/intelligence-agent.env" "$VERIFY_ROOT/usr/share/solarminer/intelligence-agent/agent-service.mjs" "$VERIFY_ROOT/usr/share/solarminer/intelligence-mcp/server.mjs" "$VERIFY_ROOT/opt/solarminer/intelligence/app/node_modules/@twigpine/openclaude/dist/sdk.mjs" "$VERIFY_ROOT/var/lib/solarminer-intelligence/work"
+          touch "$VERIFY_ROOT/etc/solarminer/intelligence-agent.env" "$VERIFY_ROOT/usr/share/solarminer/intelligence-agent/agent-service.mjs" "$VERIFY_ROOT/usr/share/solarminer/intelligence-mcp/server.mjs" "$VERIFY_ROOT/usr/share/solarminer/intelligence-mcp/scheduled-analysis-policy.mjs" "$VERIFY_ROOT/opt/solarminer/intelligence/app/node_modules/@twigpine/openclaude/dist/sdk.mjs" "$VERIFY_ROOT/var/lib/solarminer-intelligence/work"
           install -m 0755 /usr/bin/true "$VERIFY_ROOT/usr/sbin/solarminer-tailscale-cert"
           install -m 0755 /usr/bin/true "$VERIFY_ROOT/usr/sbin/solarminer-intelligence-bootstrap"
           for TARGET in sysinit local-fs sockets network-online; do
@@ -186,7 +186,7 @@ jobs:
 
       - name: Run OpenClaude and SolarMiner MCP integration tests
         working-directory: solarminer-gateway-code02-v0.6.9-candidate
-        run: node --test tools/solarminer_intelligence_mcp/server.test.mjs tools/solarminer_intelligence_mcp/agent-service.test.mjs tools/solarminer_intelligence_mcp/sdk-diagnostics.test.mjs
+        run: node --test tools/solarminer_intelligence_mcp/server.test.mjs tools/solarminer_intelligence_mcp/scheduled-analysis-policy.test.mjs tools/solarminer_intelligence_mcp/agent-service.test.mjs tools/solarminer_intelligence_mcp/sdk-diagnostics.test.mjs
 
       - name: Verify the pinned OpenClaude SDK with the production Node runtime
         uses: actions/setup-node@v4

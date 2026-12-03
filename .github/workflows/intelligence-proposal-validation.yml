@@ -36,7 +36,7 @@ jobs:
         run: PYTHONPATH=src python -m pytest -q
       - name: Run Intelligence service tests
         working-directory: solarminer-gateway-code02-v0.6.9-candidate/tools/solarminer_intelligence_mcp
-        run: node --test agent-service.test.mjs
+        run: node --test agent-service.test.mjs scheduled-analysis-policy.test.mjs
       - name: Verify the pinned OpenClaude and Ollama request contract
         working-directory: solarminer-gateway-code02-v0.6.9-candidate
         run: |

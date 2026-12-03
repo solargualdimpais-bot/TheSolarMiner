@@ -514,7 +514,12 @@ async function localModelStatus() {
   }
 }
 
-async function runAnalysis(prompt, { development = false, provider = 'ollama', diagnosticId = null, timeoutOverrideMs = null } = {}) {
+async function runAnalysis(prompt, { development = false, provider = 'ollama', diagnosticId = null,
+  timeoutOverrideMs = null, scheduledTopicId = null } = {}) {
+  if (scheduledTopicId !== null && !['readings', 'solar_forecast', 'gateway_communication',
+    'automations', 'software_quality', 'surplus_management'].includes(scheduledTopicId)) {
+    throw new Error('scheduled_analysis_topic_invalid');
+  }
   const analysisStartedAt = Date.now();
   setIntelligenceDiagnosticContext({ diagnosticId, stage: 'provider_precheck', startedAt: analysisStartedAt });
   updateRequestDiagnostic(diagnosticId, { stage: 'provider_precheck' });
@@ -564,7 +569,9 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
         model: inference.model,
         env: inference.env,
         abortController,
-        systemPrompt: development
+        systemPrompt: scheduledTopicId
+          ? `You are SolarMiner Intelligence performing the scheduled read-only evaluation for topic ${scheduledTopicId}. Use only the topic-specific read-only MCP tools exposed to you. Read the minimum relevant evidence, call each necessary source no more than once, and do not request unrelated datasets or repeat a query. Preserve source, timestamp, freshness, and unavailable/truncated markers. Never infer missing facts. Produce a concise valid JSON report with at most three concrete findings; each finding must cite evidence and may propose a code change, but must never execute changes or control devices. If evidence is insufficient, return zero findings and state why in the summary.`
+          : development
           ? 'You are SolarMiner Intelligence in an isolated source-development session. Use the read-only SolarMiner MCP tools to verify the reported problem, then make a focused code change in this checkout only when evidence supports it. Add new regression tests when useful, but do not edit existing test files, release workflows, Git metadata, signing material, or claim tests were run. After a source change, invoke solarminer_validate_intelligence_workspace with gateway-python for Gateway Python changes, intelligence for MCP/agent changes, or both when appropriate, and report the exact results. You have no shell or publication tools. Do not access or modify the live installation, database, settings, services, or devices. Report evidence, exact changed files, and validation still required. Essential energy and protection behavior must remain local and independent of the cloud model.'
           : 'You are SolarMiner Intelligence. Use only the read-only SolarMiner MCP tools. Never claim live device data when a tool marks it cached or unavailable. Compare all Gateway-reported equipment, energy-engine readings, production/consumption forecasts and history. Evaluate forecast error, bias, confidence and calibration using the Energy Engine evidence. Analyze update failures/rollbacks from persisted diagnostics. Compare device commands with later observed state, clearly distinguishing confirmed, unconfirmed and unavailable responses. Assess DPS mappings using exact product identity and source confidence; label unknowns and conflicts, never guess a physical meaning or unit. MAC/IP discovery is limited to cached inventory; do not scan the LAN. You may formulate concrete, testable software-change proposals for any engine, with evidence and regression tests, but never execute a device command, change active settings, edit production code, bypass tests/signatures/recovery, or claim a proposed algorithm is validated. Essential energy and protection behavior must remain local and independent of the cloud model.',
         // The MCP subprocess must not inherit the OpenAI credential. OpenClaude
@@ -581,6 +588,7 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
               `SOLARMINER_INTELLIGENCE_DEV_WORKSPACE=${developmentWorkspace}`,
               'SOLARMINER_INTELLIGENCE_TOKEN_FILE=/usr/share/solarminer/intelligence-mcp/service.token',
               `NODE_EXTRA_CA_CERTS=${process.env.SOLARMINER_GATEWAY_CA || '/usr/share/solarminer/intelligence-agent/gateway-ca.crt'}`,
+              ...(scheduledTopicId ? [`SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC=${scheduledTopicId}`] : []),
               process.env.SOLARMINER_NODE || process.execPath,
               process.env.SOLARMINER_MCP_SERVER || '/usr/share/solarminer/intelligence-mcp/server.mjs'],
             env: {},
@@ -775,7 +783,7 @@ async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {
     if (skipReason) throw Object.assign(new Error(skipReason), { skipReason });
     const report = await runAnalysis(
       `Executa a avaliação agendada do tema “${topic.title}” usando os relatórios, erros, dados e ferramentas disponíveis do SolarMiner. Considera apenas evidência observável; identifica fontes e datas, distingue dados atuais, históricos, em cache e indisponíveis. Não examines temas fora deste âmbito e não alteres código, configurações, serviços ou equipamentos. Devolve exclusivamente JSON válido com a forma: {"title":"...","summary":"...","findings":[{"title":"...","observed":"...","suggestion":"...","evidence":["..."],"files":["..."],"test_plan":"..."}]}. Cada finding tem de ser uma proposta concreta, sustentada por evidência, e pode haver zero propostas. Nunca inventes ficheiros, métricas ou resultados de testes.`,
-      { timeoutOverrideMs: 2 * 60 * 60 * 1000 },
+      { timeoutOverrideMs: 2 * 60 * 60 * 1000, scheduledTopicId: topic.id },
     );
     const parsed = parseScheduledReport(report.answer, topic);
     payload = { title: parsed.title, summary: parsed.summary || 'Avaliação concluída.',
