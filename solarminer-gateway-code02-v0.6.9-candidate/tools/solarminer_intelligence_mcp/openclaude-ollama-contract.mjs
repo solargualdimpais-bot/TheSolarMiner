@@ -147,3 +147,8 @@ try {
   ]);
   await rm(root, { recursive: true, force: true });
 }
+
+// OpenClaude is a long-lived agent SDK and may retain process-wide handles after
+// a one-shot contract request. The query has been closed and the fixture cleaned
+// up above; exit explicitly so those SDK handles cannot stall CI indefinitely.
+process.exit(0);
