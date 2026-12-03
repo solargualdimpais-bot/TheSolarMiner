@@ -71,6 +71,7 @@ jobs:
           python3 -m py_compile src/solarminer_gateway/admin_terminal_broker.py
           python3 -m py_compile src/solarminer_gateway/intelligence_bootstrap_broker.py src/solarminer_gateway/intelligence_bootstrap_client.py
           python3 -m py_compile src/solarminer_gateway/intelligence_health.py
+          python3 -m py_compile src/solarminer_gateway/intelligence_npm_ci.py
           sh -n packaging/install-from-usb.sh
           sh -n packaging/solarminer-intelligence-bootstrap
           grep -q '^Depends: .*zstd' packaging/control

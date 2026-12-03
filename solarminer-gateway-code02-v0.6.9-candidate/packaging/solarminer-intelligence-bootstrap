@@ -235,8 +235,22 @@ fi
 if [ "$OPENCLAUDE_READY" -ne 1 ]; then
   log "A instalar o grafo OpenClaude/MCP fixado pelo package-lock após validar a integração local."
   chown solarminer-intelligence:solarminer-intelligence "$APP_DIR"
-  runuser -u solarminer-intelligence -- env HOME=/var/lib/solarminer-intelligence/home PATH="$NODE_DIR/bin:/usr/bin:/bin" \
-    "$NODE_DIR/bin/npm" ci --prefix "$APP_DIR" --omit=dev --no-audit --no-fund >>"$LOG" 2>&1 || fail "instalação npm determinística OpenClaude/MCP pelo lockfile falhou"
+  if ! NPM_ERROR_CODE=$(PYTHONPATH=/usr/lib/solarminer-gateway python3 -m solarminer_gateway.intelligence_npm_ci \
+    --status "$STATUS_FILE" --log "$LOG" -- \
+    runuser -u solarminer-intelligence -- env \
+      HOME=/var/lib/solarminer-intelligence/home \
+      PATH="$NODE_DIR/bin:/usr/bin:/bin" \
+      NPM_CONFIG_FETCH_RETRIES=2 \
+      NPM_CONFIG_FETCH_RETRY_MINTIMEOUT=1000 \
+      NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=10000 \
+      NPM_CONFIG_FETCH_TIMEOUT=120000 \
+      "$NODE_DIR/bin/npm" ci --prefix "$APP_DIR" --omit=dev --no-audit --no-fund \
+        --fetch-retries=2 --fetch-retry-mintimeout=1000 --fetch-retry-maxtimeout=10000 \
+        --fetch-timeout=120000)
+  then
+    [ -n "$NPM_ERROR_CODE" ] || NPM_ERROR_CODE=unknown
+    fail "npm ci OpenClaude/MCP falhou após três tentativas (npm: $NPM_ERROR_CODE); registo detalhado: $LOG"
+  fi
   printf '%s\n' "$LOCK_SHA256" > "$APP_DIR/.solarminer-lock-sha256"
   chown root:solarminer-intelligence "$APP_DIR/.solarminer-lock-sha256"
   chmod 0640 "$APP_DIR/.solarminer-lock-sha256"
