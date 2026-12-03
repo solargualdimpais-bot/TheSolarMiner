@@ -495,18 +495,23 @@ async function localModelStatus() {
   const model = process.env.SOLARMINER_OLLAMA_MODEL || 'qwen3.5:9b-q4_K_M';
   const baseUrl = (process.env.SOLARMINER_OLLAMA_BASE_URL || 'http://127.0.0.1:11434/v1').replace(/\/v1\/?$/, '');
   try {
-    const [tagsResponse, psResponse] = await Promise.all([
-      fetch(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(2000) }),
-      fetch(`${baseUrl}/api/ps`, { signal: AbortSignal.timeout(2000) }),
-    ]);
+    const tagsResponse = await fetch(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(2000) });
     if (!tagsResponse.ok) throw new Error('ollama_runtime_unavailable');
     const tags = await tagsResponse.json();
-    const ps = psResponse.ok ? await psResponse.json() : {};
     const matches = item => item?.name === model || item?.model === model;
+    const installed = Array.isArray(tags.models) && tags.models.some(matches);
+    let loaded = false;
+    try {
+      const psResponse = await fetch(`${baseUrl}/api/ps`, { signal: AbortSignal.timeout(2000) });
+      if (psResponse.ok) {
+        const ps = await psResponse.json();
+        loaded = Array.isArray(ps.models) && ps.models.some(matches);
+      }
+    } catch { /* A loaded-model query must not invalidate the installed-model list. */ }
     return {
       runtime: 'available', model,
-      installed: Array.isArray(tags.models) && tags.models.some(matches),
-      loaded: Array.isArray(ps.models) && ps.models.some(matches),
+      installed,
+      loaded,
       working: active,
     };
   } catch {
