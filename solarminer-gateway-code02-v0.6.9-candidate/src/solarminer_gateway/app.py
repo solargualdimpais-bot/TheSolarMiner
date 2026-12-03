@@ -4235,7 +4235,7 @@ def intelligence_provider_status(
     # failed. A successful local agent health response proves Node started and
     # imported its OpenClaude SDK; otherwise keep both states unknown.
     installation: dict[str, bool | None] = {"node": None, "openclaude": None,
-                                            "ollama": None, "model": False}
+                                            "ollama": None, "model": None}
     mark("ollama_binary_detection")
     try:
         installation["ollama"] = _intelligence_ollama_binary_installed()
