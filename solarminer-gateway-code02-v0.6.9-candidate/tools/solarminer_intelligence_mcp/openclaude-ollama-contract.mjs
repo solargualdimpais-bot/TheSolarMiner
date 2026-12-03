@@ -20,6 +20,7 @@ portServer.on('connection', socket => {
 });
 
 portServer.on('request', async (request, response) => {
+  console.log(`CONTRACT_HTTP ${request.method} ${request.url}`);
   if (request.method === 'GET' && request.url === '/api/version') {
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify({ version: '0.0.0-contract-test' }));
@@ -72,7 +73,9 @@ try {
     OPENCLAUDE_OLLAMA_NUM_CTX: '8192',
   };
   process.env.HOME = root;
+  console.log('CONTRACT_STAGE importing OpenClaude SDK');
   const { query } = await import(pathToFileURL(sdkPath).href);
+  console.log('CONTRACT_STAGE SDK imported; creating query');
   const agent = query({
     prompt: 'Reply with exactly the fixture response.',
     options: {
@@ -88,6 +91,7 @@ try {
   let assistantContent = '';
   let watchdog;
   try {
+    console.log('CONTRACT_STAGE consuming SDK response');
     await Promise.race([
       (async () => {
         for await (const event of agent) {
