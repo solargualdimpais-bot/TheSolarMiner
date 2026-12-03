@@ -38,7 +38,7 @@ portServer.on('request', async (request, response) => {
     response.end(JSON.stringify({ modelfile: '', parameters: '', template: '', details: { family: 'qwen' } }));
     return;
   }
-  if (request.method !== 'POST' || request.url !== '/api/chat') {
+  if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
     response.writeHead(404, { 'content-type': 'application/json' });
     response.end(JSON.stringify({ error: 'contract_route_not_found' }));
     return;
@@ -50,12 +50,28 @@ portServer.on('request', async (request, response) => {
     url: request.url,
     body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
   };
-  response.writeHead(200, { 'content-type': 'application/x-ndjson' });
-  response.end([
-    JSON.stringify({ model: 'qwen3.5:9b-q4_K_M', message: { role: 'assistant', content: assistantText }, done: false }),
-    JSON.stringify({ model: 'qwen3.5:9b-q4_K_M', message: { role: 'assistant', content: '' }, done: true, done_reason: 'stop' }),
-    '',
-  ].join('\n'));
+  console.log(`CONTRACT_REQUEST ${JSON.stringify({ model: observedRequest.body.model,
+    stream: observedRequest.body.stream, options: observedRequest.body.options ?? null })}`);
+  const completion = {
+    id: 'chatcmpl-solarminer-contract', object: 'chat.completion', created: 0,
+    model: 'qwen3.5:9b-q4_K_M',
+    choices: [{ index: 0, message: { role: 'assistant', content: assistantText }, finish_reason: 'stop' }],
+  };
+  if (observedRequest.body.stream === true) {
+    const chunk = content => ({
+      id: 'chatcmpl-solarminer-contract', object: 'chat.completion.chunk', created: 0,
+      model: 'qwen3.5:9b-q4_K_M', choices: [{ index: 0, delta: content, finish_reason: null }],
+    });
+    response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+    response.end([
+      `data: ${JSON.stringify(chunk({ role: 'assistant', content: assistantText }))}\n\n`,
+      `data: ${JSON.stringify({ ...chunk({}), choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join(''));
+  } else {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(completion));
+  }
 });
 
 try {
@@ -70,7 +86,6 @@ try {
     OPENAI_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
     OPENAI_API_KEY: 'ollama-local',
     OPENAI_MODEL: 'qwen3.5:9b-q4_K_M',
-    OPENCLAUDE_OLLAMA_NUM_CTX: '8192',
   };
   process.env.HOME = root;
   console.log('CONTRACT_STAGE importing OpenClaude SDK');
@@ -116,13 +131,13 @@ try {
   }
 
   assert.equal(observedRequest?.method, 'POST');
-  assert.equal(observedRequest?.url, '/api/chat');
+  assert.equal(observedRequest?.url, '/v1/chat/completions');
   assert.equal(observedRequest?.body?.model, 'qwen3.5:9b-q4_K_M');
-  assert.equal(observedRequest?.body?.options?.num_ctx, 8192,
-    'OpenClaude must send the configured context explicitly to Ollama');
+  assert.equal(observedRequest?.body?.stream, true,
+    'OpenClaude must use Ollama’s supported streaming Chat Completions endpoint');
   assert.equal(assistantContent, assistantText,
     'OpenClaude query() must yield Ollama assistant content to the host');
-  console.log('PASS: OpenClaude query() sent the configured model and context to native Ollama chat and yielded assistant text.');
+  console.log('PASS: OpenClaude query() sent the configured model to Ollama Chat Completions and yielded assistant text.');
 } finally {
   portServer.closeAllConnections();
   for (const socket of sockets) socket.destroy();
