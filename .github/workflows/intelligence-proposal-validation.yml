@@ -46,7 +46,7 @@ jobs:
           timeout --signal=TERM --kill-after=30s 600s npm ci --prefix "$SDK_ROOT" --omit=dev --no-audit --no-fund
           node tools/solarminer_intelligence_mcp/patch-openclaude-sdk-errors.mjs \
             "$SDK_ROOT/node_modules/@twigpine/openclaude/dist/sdk.mjs"
-          node tools/solarminer_intelligence_mcp/openclaude-ollama-contract.mjs \
+          timeout --signal=TERM --kill-after=10s 120s node tools/solarminer_intelligence_mcp/openclaude-ollama-contract.mjs \
             "$SDK_ROOT/node_modules/@twigpine/openclaude/dist/sdk.mjs"
       - name: Run embedded PWA tests
         working-directory: solarminer-gateway-code02-v0.6.9-candidate/web/pwa

@@ -208,7 +208,7 @@ jobs:
           assert.equal(typeof sdk.query, 'function');
           console.log('Pinned OpenClaude SDK imported with the production Node runtime.');
           NODE
-          node tools/solarminer_intelligence_mcp/openclaude-ollama-contract.mjs \
+          timeout --signal=TERM --kill-after=10s 120s node tools/solarminer_intelligence_mcp/openclaude-ollama-contract.mjs \
             "$SDK_ROOT/node_modules/@twigpine/openclaude/dist/sdk.mjs"
 
       - name: Check packaged PWA syntax
