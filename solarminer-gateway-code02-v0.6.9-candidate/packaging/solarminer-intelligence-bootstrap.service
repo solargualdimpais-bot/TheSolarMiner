@@ -1,6 +1,6 @@
 [Unit]
-Description=Install verified SolarMiner Intelligence runtime after Tailscale and TLS readiness
-After=network-online.target tailscaled.service nginx.service solarminer-gateway.service
+Description=Install local SolarMiner Intelligence runtime and then configure Gateway integration
+After=network-online.target solarminer-gateway.service
 Wants=network-online.target
 
 [Service]

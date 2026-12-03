@@ -63,6 +63,7 @@ try {
     OPENAI_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
     OPENAI_API_KEY: 'ollama-local',
     OPENAI_MODEL: 'qwen3.5:9b-q4_K_M',
+    OPENCLAUDE_OLLAMA_NUM_CTX: '8192',
   };
   process.env.HOME = root;
   const { query } = await import(pathToFileURL(sdkPath).href);
@@ -107,9 +108,11 @@ try {
   assert.equal(observedRequest?.method, 'POST');
   assert.equal(observedRequest?.url, '/api/chat');
   assert.equal(observedRequest?.body?.model, 'qwen3.5:9b-q4_K_M');
+  assert.equal(observedRequest?.body?.options?.num_ctx, 8192,
+    'OpenClaude must send the configured context explicitly to Ollama');
   assert.equal(assistantContent, assistantText,
     'OpenClaude query() must yield Ollama assistant content to the host');
-  console.log('PASS: real OpenClaude query() sent the configured model to native Ollama chat and yielded assistant text.');
+  console.log('PASS: OpenClaude query() sent the configured model and context to native Ollama chat and yielded assistant text.');
 } finally {
   await new Promise(resolve => portServer.close(resolve));
   await rm(root, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 [Unit]
 Description=SolarMiner Intelligence resident OpenClaude agent
-After=network-online.target tailscaled.service solarminer-gateway.service ollama.service
+After=network-online.target solarminer-gateway.service ollama.service
 Wants=network-online.target ollama.service
 ConditionPathExists=/etc/solarminer/intelligence-agent.env
 ConditionPathExists=/var/lib/solarminer-intelligence/agent-ready
@@ -17,14 +17,13 @@ Environment=HOME=/var/lib/solarminer-intelligence/home
 Environment=OPENCLAUDE_CONFIG_DIR=/var/lib/solarminer-intelligence/home/.openclaude
 Environment=SOLARMINER_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
 Environment=SOLARMINER_OLLAMA_MODEL=qwen3.5:9b-q4_K_M
+Environment=OPENCLAUDE_OLLAMA_NUM_CTX=8192
 Environment=SOLARMINER_INTELLIGENCE_URL=https://localhost:8443/api/v1/intelligence
 Environment=SOLARMINER_GATEWAY_CA=/usr/share/solarminer/intelligence-agent/gateway-ca.crt
 Environment=NODE_EXTRA_CA_CERTS=/usr/share/solarminer/intelligence-agent/gateway-ca.crt
 Environment=SOLARMINER_INTELLIGENCE_STATE=/var/lib/solarminer-intelligence/work
 Environment=SOLARMINER_INTELLIGENCE_DEV_WORKSPACE=/var/lib/solarminer-intelligence/work/source/solarminer-gateway-code02-v0.6.9-candidate
 Environment=SOLARMINER_OPENCLAUDE_SDK=/opt/solarminer/intelligence/app/node_modules/@twigpine/openclaude/dist/sdk.mjs
-# Temporary Owner-only investigation: capture short, redacted content previews at Intelligence boundaries.
-Environment=SOLARMINER_INTELLIGENCE_TRACE_CONTENT=1
 ExecStartPre=/usr/bin/test -s /opt/solarminer/intelligence/app/node_modules/@twigpine/openclaude/dist/sdk.mjs
 ExecStart=/opt/solarminer/intelligence/node-v24.22.1/bin/node /usr/share/solarminer/intelligence-agent/agent-service.mjs
 Restart=on-failure
