@@ -3920,8 +3920,12 @@ async function refreshGatewayIntelligenceProvider() {
       bootstrapButton.setAttribute("aria-label", running ? "Instalação dos componentes do Intelligence em curso" : "Instalar, reparar ou atualizar os componentes do Intelligence");
     }
     if (agentStatus) {
+      const lastFailure = bootstrap.last_failure && typeof bootstrap.last_failure === "object"
+        ? ` Última falha em ${String(bootstrap.last_failure.stage || "etapa desconhecida").replace(/_/g, " ")}: ${String(bootstrap.last_failure.message || "sem detalhe").slice(0, 240)}` : "";
+      const resumedFrom = typeof bootstrap.resume_from === "string"
+        ? ` A retomar a partir da etapa ${bootstrap.resume_from.replace(/_/g, " ")}.` : "";
       const bootstrapDetail = bootstrap.state && bootstrap.state !== "completed" && bootstrap.state !== "not_started"
-        ? ` Bootstrap: ${bootstrap.state}, etapa ${String(bootstrap.stage || "unknown").replace(/_/g, " ")}. ${bootstrap.message || ""}` : "";
+        ? ` Bootstrap: ${bootstrap.state}, etapa ${String(bootstrap.stage || "unknown").replace(/_/g, " ")}. ${bootstrap.message || ""}${resumedFrom}${lastFailure}` : lastFailure;
       agentStatus.textContent = `${agentState}.${bootstrapDetail}`;
     }
     const bytes = value => Number.isFinite(value) ? `${(value / (1024 ** 3)).toFixed(2)} GB` : null;
@@ -3932,7 +3936,11 @@ async function refreshGatewayIntelligenceProvider() {
       const stageText = bootstrap.message || (bootstrap.state === "not_started" ? "A instalação ainda não começou." : "Sem detalhe de instalação.");
       const transferText = amount && total ? ` ${amount} de ${total} recebidos${percent === null ? "" : ` (${percent}%)`}.`
         : percent !== null ? ` ${percent}% concluído.` : "";
-      downloadStatus.textContent = `Estado: ${bootstrap.state || "desconhecido"} · Etapa: ${stage}. ${stageText}${transferText}`;
+      const checkpointText = typeof bootstrap.last_completed_stage === "string"
+        ? ` Última etapa validada: ${bootstrap.last_completed_stage.replace(/_/g, " ")}.` : "";
+      const failureText = bootstrap.last_failure && typeof bootstrap.last_failure === "object"
+        ? ` Última falha (${String(bootstrap.last_failure.stage || "etapa desconhecida").replace(/_/g, " ")}): ${String(bootstrap.last_failure.message || "sem detalhe").slice(0, 240)}` : "";
+      downloadStatus.textContent = `Estado: ${bootstrap.state || "desconhecido"} · Etapa: ${stage}. ${stageText}${transferText}${checkpointText}${failureText}`;
     }
     if (progress) {
       progress.hidden = percent === null || ["not_started", "completed", "unavailable"].includes(bootstrap.state);

@@ -17,38 +17,26 @@ CURRENT_STAGE=checking_prerequisites
 write_status() {
   status_state=${1:-running}; status_stage=${2:-$CURRENT_STAGE}; status_message=${3:-A verificar a instalação.}
   status_percent=${4:--}; status_downloaded=${5:--}; status_total=${6:--}
-  if ! python3 - "$STATUS_FILE" "$status_state" "$status_stage" "$status_message" "$status_percent" "$status_downloaded" "$status_total" <<'PY'
-import grp, json, os, sys, tempfile, time
-path, state, stage, message, percent, downloaded, total = sys.argv[1:]
-def number(value):
-    return int(value) if value.isdigit() else None
-payload = {"state": state, "stage": stage, "message": message[:180], "percent": number(percent),
-           "downloaded_bytes": number(downloaded), "total_bytes": number(total), "updated_at": time.time()}
-directory = os.path.dirname(path)
-fd, temporary = tempfile.mkstemp(prefix=".intelligence-bootstrap-status-", dir=directory)
-try:
-    os.fchown(fd, 0, grp.getgrnam("solarminer").gr_gid)
-    os.fchmod(fd, 0o640)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(payload, stream, separators=(",", ":"))
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
-    directory_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try: os.fsync(directory_fd)
-    finally: os.close(directory_fd)
-finally:
-    try: os.unlink(temporary)
-    except FileNotFoundError: pass
-PY
+  if ! python3 /usr/lib/solarminer-gateway/solarminer_gateway/intelligence_bootstrap_state.py \
+      "$STATUS_FILE" "$status_state" "$status_stage" "$status_message" \
+      "$status_percent" "$status_downloaded" "$status_total"
   then log "WARNING: não foi possível atualizar o estado visível do bootstrap."; fi
 }
-fail() { rm -f "$READY_FILE" 2>/dev/null || true; write_status failed "$CURRENT_STAGE" "$*"; log "ERROR [$CURRENT_STAGE]: $*"; exit 1; }
+fail() {
+  case "${COMPONENT:-all}" in all|openclaude) rm -f "$READY_FILE" 2>/dev/null || true ;; esac
+  write_status failed "$CURRENT_STAGE" "$*"
+  log "ERROR [$CURRENT_STAGE]: $*"
+  exit 1
+}
 
 STATE=/var/lib/solarminer/intelligence/runtime-installed
 [ "$(id -u)" -eq 0 ] || fail "bootstrap exige root"
-rm -f "$READY_FILE"
+COMPONENT=all
+if [ "$#" -gt 0 ]; then
+  [ "$#" -eq 2 ] && [ "$1" = --component || fail "uso: solarminer-intelligence-bootstrap [--component ollama|model|openclaude]"
+  case "$2" in ollama|model|openclaude) COMPONENT=$2 ;; *) fail "componente Intelligence desconhecido: $2" ;; esac
+fi
+case "$COMPONENT" in all|openclaude) rm -f "$READY_FILE" ;; esac
 write_status running "$CURRENT_STAGE" "A verificar os pré-requisitos de segurança."
 command -v curl >/dev/null 2>&1 || fail "curl não está instalado"
 command -v python3 >/dev/null 2>&1 || fail "Python 3 não está instalado"
@@ -141,17 +129,12 @@ from pathlib import Path
 from solarminer_gateway.intelligence_health import validate_ollama_environment
 validate_ollama_environment(Path("/proc", sys.argv[1], "environ").read_bytes())
 PY
-MODEL_STATE=$(curl --silent --show-error --max-time 10 http://127.0.0.1:11434/api/tags -o "$TMP/ollama-tags.json" 2>>"$LOG" && python3 - "$TMP/ollama-tags.json" "$OLLAMA_MODEL" <<'PY'
-import json,sys
-try:
-    data=json.load(open(sys.argv[1],encoding="utf-8"))
-    names={m.get("name") for m in data.get("models",[]) if isinstance(m,dict)}
-except Exception:
-    print("unknown")
-    raise SystemExit(0)
-print("installed" if sys.argv[2] in names else "missing")
-PY
-) || fail "não foi possível consultar a lista de modelos; download cancelado para evitar reinstalação indevida"
+if [ "$COMPONENT" = ollama ]; then
+  CURRENT_STAGE=ollama_component_complete
+  write_status completed "$CURRENT_STAGE" "O serviço Ollama local e a API foram verificados; o modelo não foi alterado." 100
+  exit 0
+fi
+MODEL_STATE=$(PYTHONPATH=/usr/lib/solarminer-gateway python3 -m solarminer_gateway.intelligence_ollama_pull --check-model "$OLLAMA_MODEL" 2>>"$LOG") || fail "não foi possível consultar a lista de modelos; download cancelado para evitar reinstalação indevida"
 case "$MODEL_STATE" in installed) log "Modelo $OLLAMA_MODEL já existe; não será descarregado novamente." ;; missing) ;;
   *) fail "resposta inválida ao consultar a lista de modelos Ollama" ;; esac
 if [ "$MODEL_STATE" = missing ]; then
@@ -164,70 +147,7 @@ if [ "$MODEL_STATE" = missing ]; then
   AVAILABLE_KB=$(df -Pk "$DISK_CHECK_PATH" 2>/dev/null | awk 'NR==2 {print $4}')
   [ -n "$AVAILABLE_KB" ] && [ "$AVAILABLE_KB" -ge 12000000 ] || fail "espaço livre insuficiente para descarregar e validar o modelo Qwen (necessários cerca de 12 GB livres)"
   log "A descarregar o modelo local $OLLAMA_MODEL; esta transferência pode demorar e ocupar vários gigabytes."
-  if ! python3 - "$OLLAMA_MODEL" "$STATUS_FILE" 2>"$TMP/model-pull.err" <<'PY'
-import grp, json, os, sys, tempfile, time
-from urllib.request import Request, urlopen
-
-model, status_path = sys.argv[1:]
-layers = {}
-last_write = 0.0
-last_percent = -1
-
-def write_status(percent, downloaded, total, message):
-    global last_write, last_percent
-    now = time.time()
-    if percent == last_percent and now - last_write < 2:
-        return
-    payload = {"state":"running", "stage":"downloading_model", "message":message[:180],
-               "percent":percent, "downloaded_bytes":downloaded, "total_bytes":total, "updated_at":now}
-    directory = os.path.dirname(status_path)
-    fd, temporary = tempfile.mkstemp(prefix=".intelligence-bootstrap-status-", dir=directory)
-    try:
-        os.fchown(fd, 0, grp.getgrnam("solarminer").gr_gid)
-        os.fchmod(fd, 0o640)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, separators=(",", ":")); stream.write("\n")
-            stream.flush(); os.fsync(stream.fileno())
-        os.replace(temporary, status_path)
-    finally:
-        try: os.unlink(temporary)
-        except FileNotFoundError: pass
-    last_write, last_percent = now, percent
-
-finished = False
-last_error = None
-for attempt in range(1, 4):
-  try:
-    request = Request("http://127.0.0.1:11434/api/pull",
-                      data=json.dumps({"name":model,"stream":True}).encode("utf-8"),
-                      headers={"Content-Type":"application/json"}, method="POST")
-    with urlopen(request, timeout=900) as response:
-      for raw_line in response:
-        if not raw_line.strip(): continue
-        event = json.loads(raw_line.decode("utf-8"))
-        if event.get("error"): raise RuntimeError(str(event["error"])[:300])
-        digest = event.get("digest")
-        if isinstance(digest, str) and isinstance(event.get("total"), int):
-            layers[digest] = (max(0, int(event.get("completed") or 0)), max(0, int(event["total"])))
-        total = sum(item[1] for item in layers.values())
-        downloaded = sum(min(item[0], item[1]) for item in layers.values())
-        percent = min(100, int(downloaded * 100 / total)) if total else None
-        if event.get("status") == "success":
-            finished = True
-            write_status(100, total, total, "Download concluído; a validar modelo.")
-        elif percent is not None: write_status(percent, downloaded, total, "A descarregar o modelo Ollama.")
-        else: write_status(None, None, None, "A preparar o download do modelo Ollama.")
-    if finished: break
-    raise RuntimeError("ollama_pull_did_not_complete")
-  except Exception as error:
-    last_error = error
-    if attempt < 3:
-      write_status(None, None, None, f"Ligação interrompida; retomar download ({attempt}/3).")
-      time.sleep(attempt * 5)
-if not finished:
-    print(f"QWEN_PULL_ERROR:{type(last_error).__name__}:{str(last_error)[:120]}", file=sys.stderr)
-    raise SystemExit(1)
-PY
+  if ! PYTHONPATH=/usr/lib/solarminer-gateway python3 -m solarminer_gateway.intelligence_ollama_pull "$OLLAMA_MODEL" "$STATUS_FILE" 2>"$TMP/model-pull.err"
   then
     PULL_ERROR=$(tail -n 1 "$TMP/model-pull.err" | tr '\r\n' '  ')
     write_status failed "$CURRENT_STAGE" "Falha no download do Qwen: ${PULL_ERROR#QWEN_PULL_ERROR:}"
@@ -252,6 +172,11 @@ if result.get("done") is not True:
     raise SystemExit("OLLAMA_SMOKE_GENERATION_NOT_COMPLETE")
 PY
 log "Ollama $OLLAMA_VERSION e modelo $OLLAMA_MODEL instalados; inferência local smoke test passou."
+if [ "$COMPONENT" = model ]; then
+  CURRENT_STAGE=model_component_complete
+  write_status completed "$CURRENT_STAGE" "Ollama e Qwen foram verificados localmente; OpenClaude não foi alterado." 100
+  exit 0
+fi
 
 # Remote Tailscale is optional. Only the local authenticated MCP-to-Gateway
 # channel is required before installing the resident integration.

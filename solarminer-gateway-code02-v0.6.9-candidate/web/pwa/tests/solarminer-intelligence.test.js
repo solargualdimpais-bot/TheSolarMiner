@@ -94,6 +94,9 @@ test('PWA uses authenticated Gateway endpoints for provider setup, revocation an
   assert.match(auth, /Credencial Gateway → OpenClaude: rejeitada/);
   assert.doesNotMatch(auth, /sudo\s+grep.*solarminer-intelligence-access/);
   assert.match(app, /state\.bootstrap/);
+  assert.match(app, /Última etapa validada/);
+  assert.match(app, /Última falha/);
+  assert.match(app, /A retomar a partir da etapa/);
   assert.match(app, /installed\.ollama === true \? \(local\.runtime === "available" \? "instalado e a responder" : "instalado; serviço sem resposta"\)/);
   assert.match(app, /installed\.ollama === false \? "executável não encontrado" : "estado de instalação desconhecido/);
   assert.match(app, /estado de instalação desconhecido porque a consulta ao Gateway falhou/);

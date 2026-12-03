@@ -43,8 +43,9 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-MemoryMax=1G
-CPUQuota=150%
+# Ollama is a separate local service and owns the model memory budget. Keep
+# inference concurrency and context bounded there; do not impose an arbitrary
+# 1 GiB / 150% ceiling on the resident SDK process on the 16 GiB reference host.
 TasksMax=64
 ReadWritePaths=/var/lib/solarminer-intelligence/work /var/lib/solarminer-intelligence/home
 ReadOnlyPaths=/usr/share/solarminer/intelligence-agent /usr/share/solarminer/intelligence-mcp /opt/solarminer/intelligence

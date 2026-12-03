@@ -10,8 +10,14 @@ assert.ok(sdkPath, 'pass the installed OpenClaude sdk.mjs path');
 
 const root = await mkdtemp(join(tmpdir(), 'solarminer-openclaude-ollama-contract-'));
 const portServer = createServer();
+const sockets = new Set();
 let observedRequest = null;
 const assistantText = 'solarminer-openclaude-sdk-contract-ok';
+
+portServer.on('connection', socket => {
+  sockets.add(socket);
+  socket.once('close', () => sockets.delete(socket));
+});
 
 portServer.on('request', async (request, response) => {
   if (request.method === 'GET' && request.url === '/api/version') {
@@ -114,6 +120,11 @@ try {
     'OpenClaude query() must yield Ollama assistant content to the host');
   console.log('PASS: OpenClaude query() sent the configured model and context to native Ollama chat and yielded assistant text.');
 } finally {
-  await new Promise(resolve => portServer.close(resolve));
+  portServer.closeAllConnections();
+  for (const socket of sockets) socket.destroy();
+  await Promise.race([
+    new Promise(resolve => portServer.close(resolve)),
+    new Promise(resolve => setTimeout(resolve, 2_000)),
+  ]);
   await rm(root, { recursive: true, force: true });
 }

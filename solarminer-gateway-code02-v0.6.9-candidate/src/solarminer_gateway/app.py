@@ -4647,6 +4647,32 @@ def _read_intelligence_bootstrap_status() -> dict[str, Any]:
     updated_at = value.get("updated_at")
     if not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool) or updated_at < 0:
         raise OSError("intelligence_bootstrap_status_invalid")
+    checkpoint_fields: dict[str, Any] = {}
+    if value.get("schema") == 1:
+        completed_stages = value.get("completed_stages")
+        if (not isinstance(completed_stages, list) or len(completed_stages) > 64 or
+                any(not isinstance(item, str) or not re.fullmatch(r"[a-z_]{1,48}", item)
+                    for item in completed_stages)):
+            raise OSError("intelligence_bootstrap_status_invalid")
+        last_completed = value.get("last_completed_stage")
+        resume_from = value.get("resume_from")
+        for item in (last_completed, resume_from):
+            if item is not None and (not isinstance(item, str) or not re.fullmatch(r"[a-z_]{1,48}", item)):
+                raise OSError("intelligence_bootstrap_status_invalid")
+        last_failure = value.get("last_failure")
+        if last_failure is not None:
+            if (not isinstance(last_failure, dict) or
+                    not isinstance(last_failure.get("stage"), str) or
+                    not re.fullmatch(r"[a-z_]{1,48}", last_failure["stage"]) or
+                    not isinstance(last_failure.get("message"), str) or len(last_failure["message"]) > 500 or
+                    not isinstance(last_failure.get("at"), (int, float))):
+                raise OSError("intelligence_bootstrap_status_invalid")
+            last_failure = {"stage": last_failure["stage"], "message": last_failure["message"],
+                            "at": last_failure["at"]}
+        checkpoint_fields = {"completed_stages": completed_stages,
+                             "last_completed_stage": last_completed,
+                             "resume_from": resume_from,
+                             "last_failure": last_failure}
     # Ollama pulls use a long idle-read deadline and the local model smoke test
     # has a 10-minute inference deadline without progress events. Keep both
     # bounded operations marked running until their actual limits have passed.
@@ -4654,9 +4680,10 @@ def _read_intelligence_bootstrap_status() -> dict[str, Any]:
     if value["state"] == "running" and time.time() - updated_at > stale_after:
         return {"state": "stale", "stage": stage, "message": "A instalação deixou de atualizar o estado.",
                 "percent": percent, "downloaded_bytes": byte_values[0], "total_bytes": byte_values[1],
-                "updated_at": updated_at}
+                "updated_at": updated_at, **checkpoint_fields}
     return {"state": value["state"], "stage": stage, "message": message, "percent": percent,
-            "downloaded_bytes": byte_values[0], "total_bytes": byte_values[1], "updated_at": updated_at}
+            "downloaded_bytes": byte_values[0], "total_bytes": byte_values[1], "updated_at": updated_at,
+            **checkpoint_fields}
 
 
 @app.post("/api/v1/intelligence/ask")

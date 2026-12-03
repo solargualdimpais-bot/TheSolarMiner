@@ -70,7 +70,9 @@ def test_bootstrap_service_can_install_system_runtime_after_security_checks():
     assert "NoNewPrivileges=true" in service
     assert "Environment=HOME=/root" in service
     assert "TimeoutStartSec=2h" in service
-    assert "Tailscale and TLS" in service
+    assert "Tailscale" not in service
+    component_service = (root / "packaging" / "solarminer-intelligence-component@.service").read_text(encoding="utf-8")
+    assert "--component %i" in component_service
     assert "install -d -o root -g root -m 0755 /opt/solarminer/intelligence" in postinst
     assert "install -d -o root -g root -m 0750 /var/lib/solarminer/intelligence" in postinst
     assert postinst.index("/opt/solarminer/intelligence") < postinst.index(timer_enable)
@@ -132,11 +134,17 @@ def test_upgrade_drains_stale_admin_terminal_sessions_before_reopening_socket():
 
 
 def test_bootstrap_publishes_download_progress_for_owner_console():
-    bootstrap = (Path(__file__).parents[1] / "packaging" / "solarminer-intelligence-bootstrap").read_text(encoding="utf-8")
-    for expected in ("/api/pull", '"percent":percent', '"downloaded_bytes":downloaded',
-                     '"total_bytes":total', '"stage":"downloading_model"',
-                     'write_status failed "$CURRENT_STAGE"'):
-        assert expected in bootstrap
+    root = Path(__file__).parents[1]
+    bootstrap = (root / "packaging" / "solarminer-intelligence-bootstrap").read_text(encoding="utf-8")
+    puller = (root / "src" / "solarminer_gateway" / "intelligence_ollama_pull.py").read_text(encoding="utf-8")
+    state_helper = (root / "src" / "solarminer_gateway" / "intelligence_bootstrap_state.py").read_text(encoding="utf-8")
+    assert "-m solarminer_gateway.intelligence_ollama_pull" in bootstrap
+    for expected in ("/api/pull", "range(1, attempts + 1)", "timeout: int = 900"):
+        assert expected in puller
+    for expected in ('"percent":', '"downloaded_bytes":', '"total_bytes":'):
+        assert expected in state_helper
+    assert '"downloading_model"' in puller
+    assert 'write_status failed "$CURRENT_STAGE"' in bootstrap
 
 
 def test_intelligence_bootstrap_can_retry_partial_install_and_apply_pinned_component_updates():

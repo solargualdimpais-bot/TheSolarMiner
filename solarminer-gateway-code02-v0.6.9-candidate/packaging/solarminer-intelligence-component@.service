@@ -1,0 +1,16 @@
+[Unit]
+Description=Install or recover the SolarMiner Intelligence %i component
+After=network-online.target solarminer-gateway.service
+Wants=network-online.target
+ConditionPathExists=/usr/sbin/solarminer-intelligence-bootstrap
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+Environment=HOME=/root
+ExecStart=/usr/sbin/solarminer-intelligence-bootstrap --component %i
+TimeoutStartSec=2h
+UMask=0077
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
