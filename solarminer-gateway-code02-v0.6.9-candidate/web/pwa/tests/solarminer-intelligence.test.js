@@ -40,6 +40,7 @@ test('Owner has an Intelligence panel with protected provider setup and read-onl
   assert.match(html, /gateway-intelligence-api-key/);
   assert.match(html, /gateway-intelligence-model/);
   assert.match(html, /gateway-intelligence-analysis-settings/);
+  assert.match(html, /gateway-intelligence-analysis-status/);
   assert.match(html, /Aguardando as avaliações/);
   assert.doesNotMatch(html, /data-intelligence-tab="chat"/);
   assert.match(html, /previsões e histórico do Energy Engine/i);
@@ -75,6 +76,8 @@ test('PWA uses authenticated Gateway endpoints for provider setup, revocation an
   assert.match(auth, /saveGatewayIntelligenceProvider\(apiKey, model\)/);
   assert.match(auth, /revokeGatewayIntelligenceProvider/);
   assert.match(auth, /readGatewayIntelligenceAnalysisSettings/);
+  assert.match(auth, /readGatewayIntelligenceAnalysisStatus/);
+  assert.match(auth, /\/api\/v1\/intelligence\/analysis-status/);
   assert.match(auth, /saveGatewayIntelligenceAnalysisSettings/);
   assert.match(auth, /decideGatewayIntelligenceProposal/);
   assert.match(auth, /createGatewayIntelligenceUpdateBatch/);
@@ -82,6 +85,8 @@ test('PWA uses authenticated Gateway endpoints for provider setup, revocation an
   assert.match(auth, /\/api\/v1\/intelligence\/update-batches/);
   assert.match(auth, /readGatewayIntelligenceReviews/);
   assert.match(app, /refreshGatewayIntelligenceProvider/);
+  assert.match(app, /Intelligence ativo e em espera/);
+  assert.match(app, /A analisar:/);
   assert.match(app, /Diagnóstico: \$\{diagnosis\}/);
   assert.match(app, /diagnoseGatewayIntelligenceFailure\(error\)/);
   assert.match(app, /showOperationResult\("Diagnóstico do Intelligence", diagnosis\)/);
@@ -89,6 +94,9 @@ test('PWA uses authenticated Gateway endpoints for provider setup, revocation an
   assert.match(auth, /Credencial Gateway → OpenClaude: rejeitada/);
   assert.doesNotMatch(auth, /sudo\s+grep.*solarminer-intelligence-access/);
   assert.match(app, /state\.bootstrap/);
+  assert.match(app, /Última etapa validada/);
+  assert.match(app, /Última falha/);
+  assert.match(app, /A retomar a partir da etapa/);
   assert.match(app, /installed\.ollama === true \? \(local\.runtime === "available" \? "instalado e a responder" : "instalado; serviço sem resposta"\)/);
   assert.match(app, /installed\.ollama === false \? "executável não encontrado" : "estado de instalação desconhecido/);
   assert.match(app, /estado de instalação desconhecido porque a consulta ao Gateway falhou/);

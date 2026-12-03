@@ -37,6 +37,18 @@ test('MCP lists read-only SolarMiner, diagnostics and private GitHub report tool
   ]);
 });
 
+test('scheduled MCP sessions expose only their topic tools and reject other topics read-only', async () => {
+  const responses = await run([
+    { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+      name: 'solarminer_gateway_diagnostics', arguments: { limit: 200 },
+    } },
+  ], { SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC: 'readings' });
+  assert.deepEqual(responses[0].result.tools.map(tool => tool.name),
+    ['solarminer_device_readings', 'solarminer_recent_events']);
+  assert.equal(responses[1].error.message, 'tool_not_allowed_for_analysis_topic');
+});
+
 test('workspace validation accepts only a fixed suite and delegates execution to the isolated root broker', async t => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'solarminer-workspace-validation-'));
   const tokenFile = path.join(temp, 'service.token');

@@ -70,7 +70,9 @@ def test_bootstrap_service_can_install_system_runtime_after_security_checks():
     assert "NoNewPrivileges=true" in service
     assert "Environment=HOME=/root" in service
     assert "TimeoutStartSec=2h" in service
-    assert "Tailscale and TLS" in service
+    assert "Tailscale" not in service
+    component_service = (root / "packaging" / "solarminer-intelligence-component@.service").read_text(encoding="utf-8")
+    assert "--component %i" in component_service
     assert "install -d -o root -g root -m 0755 /opt/solarminer/intelligence" in postinst
     assert "install -d -o root -g root -m 0750 /var/lib/solarminer/intelligence" in postinst
     assert postinst.index("/opt/solarminer/intelligence") < postinst.index(timer_enable)
@@ -132,11 +134,17 @@ def test_upgrade_drains_stale_admin_terminal_sessions_before_reopening_socket():
 
 
 def test_bootstrap_publishes_download_progress_for_owner_console():
-    bootstrap = (Path(__file__).parents[1] / "packaging" / "solarminer-intelligence-bootstrap").read_text(encoding="utf-8")
-    for expected in ("/api/pull", '"percent":percent', '"downloaded_bytes":downloaded',
-                     '"total_bytes":total', '"stage":"downloading_model"',
-                     'write_status failed "$CURRENT_STAGE"'):
-        assert expected in bootstrap
+    root = Path(__file__).parents[1]
+    bootstrap = (root / "packaging" / "solarminer-intelligence-bootstrap").read_text(encoding="utf-8")
+    puller = (root / "src" / "solarminer_gateway" / "intelligence_ollama_pull.py").read_text(encoding="utf-8")
+    state_helper = (root / "src" / "solarminer_gateway" / "intelligence_bootstrap_state.py").read_text(encoding="utf-8")
+    assert "-m solarminer_gateway.intelligence_ollama_pull" in bootstrap
+    for expected in ("/api/pull", "range(1, attempts + 1)", "timeout: int = 900"):
+        assert expected in puller
+    for expected in ('"percent":', '"downloaded_bytes":', '"total_bytes":'):
+        assert expected in state_helper
+    assert '"downloading_model"' in puller
+    assert 'write_status failed "$CURRENT_STAGE"' in bootstrap
 
 
 def test_intelligence_bootstrap_can_retry_partial_install_and_apply_pinned_component_updates():
@@ -152,13 +160,24 @@ def test_intelligence_bootstrap_can_retry_partial_install_and_apply_pinned_compo
 
 
 def test_openclaude_ollama_sdk_pin_matches_real_sdk_release_contract_test():
+    import json
+
     root = Path(__file__).parents[1]
     bootstrap = (root / "packaging" / "solarminer-intelligence-bootstrap").read_text(encoding="utf-8")
     workflow = (root.parent / ".github" / "workflows" / "gateway-release.yml").read_text(encoding="utf-8")
+    runtime_package = json.loads((root / "packaging" / "intelligence-runtime" / "package.json").read_text(encoding="utf-8"))
+    runtime_lock = json.loads((root / "packaging" / "intelligence-runtime" / "package-lock.json").read_text(encoding="utf-8"))
     contract_test = root / "tools" / "solarminer_intelligence_mcp" / "openclaude-ollama-contract.mjs"
 
+    assert runtime_package["dependencies"] == {
+        "@anthropic-ai/sdk": "0.137.0",
+        "@modelcontextprotocol/sdk": "1.32.1",
+        "@twigpine/openclaude": "0.36.0",
+    }
+    for package, version in runtime_package["dependencies"].items():
+        assert runtime_lock["packages"][f"node_modules/{package}"]["version"] == version
+    assert "npm ci --prefix \"$SDK_ROOT\"" in workflow
     assert "OPENCLAUDE_VERSION=0.36.0" in bootstrap
-    assert "@twigpine/openclaude@0.36.0" in workflow
     assert "patch-openclaude-sdk-errors.mjs" in bootstrap
     assert "error_message" in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
     assert "LogsDirectory=solarminer-intelligence" in (root / "packaging" / "solarminer-intelligence.service").read_text(encoding="utf-8")
@@ -166,11 +185,23 @@ def test_openclaude_ollama_sdk_pin_matches_real_sdk_release_contract_test():
     assert "observedRequest?.body?.model" in contract_test.read_text(encoding="utf-8")
 
 
+def test_scheduled_analysis_context_policy_is_installed_with_the_mcp_server():
+    root = Path(__file__).parents[1]
+    build = (root / "packaging" / "build-deb.sh").read_text(encoding="utf-8")
+    workflow = (root.parent / ".github" / "workflows" / "gateway-release.yml").read_text(encoding="utf-8")
+    policy = root / "tools" / "solarminer_intelligence_mcp" / "scheduled-analysis-policy.mjs"
+
+    assert policy.is_file()
+    assert 'cp "$ROOT/tools/solarminer_intelligence_mcp/scheduled-analysis-policy.mjs" "$STAGE/usr/share/solarminer/intelligence-mcp/scheduled-analysis-policy.mjs"' in build
+    assert 'chmod 0644 "$STAGE/usr/share/solarminer/intelligence-mcp/scheduled-analysis-policy.mjs"' in build
+    assert '"$VERIFY_ROOT/usr/share/solarminer/intelligence-mcp/scheduled-analysis-policy.mjs"' in workflow
+
+
 def test_gateway_release_version_is_consistent_across_package_entrypoints():
     root = Path(__file__).parents[1]
-    assert "Version: 0.6.297" in (root / "packaging" / "control").read_text(encoding="utf-8")
-    assert 'PACKAGE_VERSION = "0.6.297"' in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
-    assert "TARGET_VERSION=0.6.297" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
+    assert "Version: 0.6.298" in (root / "packaging" / "control").read_text(encoding="utf-8")
+    assert 'PACKAGE_VERSION = "0.6.298"' in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
+    assert "TARGET_VERSION=0.6.298" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
 
 
 def test_debian_package_builder_sets_installed_size_and_release_verifies_it():

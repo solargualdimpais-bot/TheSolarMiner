@@ -98,6 +98,7 @@ def run_suite(suite: str) -> dict[str, object]:
                 node = "/opt/solarminer/intelligence/node-v24.22.1/bin/node"
                 if suite == "intelligence":
                     test_args = [node, "--test", "tools/solarminer_intelligence_mcp/server.test.mjs",
+                                 "tools/solarminer_intelligence_mcp/scheduled-analysis-policy.test.mjs",
                                  "tools/solarminer_intelligence_mcp/agent-service.test.mjs"]
                     environment = ["HOME=/tmp", "TMPDIR=/tmp", "NODE_OPTIONS=--disable-proto=throw"]
                 elif suite == "pwa":

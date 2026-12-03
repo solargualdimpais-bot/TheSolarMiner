@@ -1,4 +1,5 @@
 import json
+import stat
 import time
 import uuid
 from types import SimpleNamespace
@@ -708,6 +709,56 @@ def test_intelligence_bootstrap_repair_is_not_queued_twice_while_running(client,
     assert response.status_code == 200
     assert response.json() == {"status": "already_running", "queued": False}
     assert calls == []
+
+
+@pytest.mark.parametrize(("stage", "age_seconds", "expected"), [
+    ("model_smoke_test", 240, "running"),
+    ("model_smoke_test", 661, "stale"),
+    ("downloading_model", 900, "running"),
+    ("downloading_model", 961, "stale"),
+    ("installing_node", 240, "stale"),
+])
+def test_bootstrap_status_uses_stage_appropriate_stale_deadline(monkeypatch, stage, age_seconds, expected):
+    now = 2_000_000_000.0
+    payload = json.dumps({"state": "running", "stage": stage, "message": "A testar.",
+                          "percent": None, "downloaded_bytes": None, "total_bytes": None,
+                          "updated_at": now - age_seconds}).encode()
+    monkeypatch.setattr(gateway, "INTELLIGENCE_BOOTSTRAP_STATUS_PATH", "/tmp/bootstrap-status.json")
+    monkeypatch.setattr(gateway.os, "open", lambda *_args, **_kwargs: 77)
+    monkeypatch.setattr(gateway.os, "fstat", lambda _fd: SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o640, st_uid=0, st_size=len(payload)))
+    monkeypatch.setattr(gateway.os, "read", lambda _fd, _limit: payload)
+    monkeypatch.setattr(gateway.os, "close", lambda _fd: None)
+    monkeypatch.setattr(gateway.time, "time", lambda: now)
+
+    result = gateway._read_intelligence_bootstrap_status()
+
+    assert result["state"] == expected
+
+
+def test_bootstrap_status_exposes_persistent_checkpoint_and_failure_reason(monkeypatch):
+    now = 2_000_000_000.0
+    payload = json.dumps({
+        "schema": 1, "state": "failed", "stage": "downloading_model",
+        "message": "Falha no download.", "percent": None, "downloaded_bytes": None,
+        "total_bytes": None, "updated_at": now, "completed_stages": ["checking_prerequisites", "starting_ollama"],
+        "last_completed_stage": "starting_ollama", "resume_from": "downloading_model",
+        "last_failure": {"stage": "downloading_model", "message": "network interrupted", "at": now},
+    }).encode()
+    monkeypatch.setattr(gateway, "INTELLIGENCE_BOOTSTRAP_STATUS_PATH", "/tmp/bootstrap-status.json")
+    monkeypatch.setattr(gateway.os, "open", lambda *_args, **_kwargs: 77)
+    monkeypatch.setattr(gateway.os, "fstat", lambda _fd: SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o640, st_uid=0, st_size=len(payload)))
+    monkeypatch.setattr(gateway.os, "read", lambda _fd, _limit: payload)
+    monkeypatch.setattr(gateway.os, "close", lambda _fd: None)
+    monkeypatch.setattr(gateway.time, "time", lambda: now)
+
+    result = gateway._read_intelligence_bootstrap_status()
+
+    assert result["last_completed_stage"] == "starting_ollama"
+    assert result["resume_from"] == "downloading_model"
+    assert result["completed_stages"] == ["checking_prerequisites", "starting_ollama"]
+    assert result["last_failure"]["message"] == "network interrupted"
 
 
 def test_intelligence_ask_forwards_only_authenticated_local_request_and_audits_metadata(client, monkeypatch):

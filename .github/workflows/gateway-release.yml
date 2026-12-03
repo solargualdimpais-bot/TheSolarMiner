@@ -113,6 +113,11 @@ jobs:
           grep -q 'ReadOnlyPaths=' packaging/solarminer-intelligence-test-runner
           grep -q '^Environment=SOLARMINER_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1$' packaging/solarminer-intelligence.service
           grep -q '^Environment=SOLARMINER_OLLAMA_MODEL=qwen3.5:9b-q4_K_M$' packaging/solarminer-intelligence.service
+          grep -q '^Environment=OPENCLAUDE_OLLAMA_NUM_CTX=8192$' packaging/solarminer-intelligence.service
+          grep -q '^User=ollama$' packaging/solarminer-intelligence-bootstrap
+          grep -q '^Environment=HOME=/usr/share/ollama$' packaging/solarminer-intelligence-bootstrap
+          ! grep -q '^command -v tailscale' packaging/solarminer-intelligence-bootstrap
+          ! grep -q '^After=.*tailscaled' packaging/solarminer-intelligence-bootstrap.service
           grep -q '^EnvironmentFile=-/etc/solarminer/intelligence-openai.env$' packaging/solarminer-intelligence.service
           grep -q '^ConditionPathExists=/etc/solarminer/intelligence-agent.env$' packaging/solarminer-intelligence.service
           ! grep -q '^Environment=CLAUDE_CODE_USE_OPENAI=1$' packaging/solarminer-intelligence.service
@@ -161,7 +166,7 @@ jobs:
           install -m 0755 /usr/bin/true "$VERIFY_ROOT/usr/bin/test"
           install -m 0755 /usr/bin/env "$VERIFY_ROOT/usr/bin/env"
           install -m 0755 /usr/bin/true "$VERIFY_ROOT/opt/solarminer/intelligence/node-v24.22.1/bin/node"
-          touch "$VERIFY_ROOT/etc/solarminer/intelligence-agent.env" "$VERIFY_ROOT/usr/share/solarminer/intelligence-agent/agent-service.mjs" "$VERIFY_ROOT/usr/share/solarminer/intelligence-mcp/server.mjs" "$VERIFY_ROOT/opt/solarminer/intelligence/app/node_modules/@twigpine/openclaude/dist/sdk.mjs" "$VERIFY_ROOT/var/lib/solarminer-intelligence/work"
+          touch "$VERIFY_ROOT/etc/solarminer/intelligence-agent.env" "$VERIFY_ROOT/usr/share/solarminer/intelligence-agent/agent-service.mjs" "$VERIFY_ROOT/usr/share/solarminer/intelligence-mcp/server.mjs" "$VERIFY_ROOT/usr/share/solarminer/intelligence-mcp/scheduled-analysis-policy.mjs" "$VERIFY_ROOT/opt/solarminer/intelligence/app/node_modules/@twigpine/openclaude/dist/sdk.mjs" "$VERIFY_ROOT/var/lib/solarminer-intelligence/work"
           install -m 0755 /usr/bin/true "$VERIFY_ROOT/usr/sbin/solarminer-tailscale-cert"
           install -m 0755 /usr/bin/true "$VERIFY_ROOT/usr/sbin/solarminer-intelligence-bootstrap"
           for TARGET in sysinit local-fs sockets network-online; do
@@ -181,7 +186,7 @@ jobs:
 
       - name: Run OpenClaude and SolarMiner MCP integration tests
         working-directory: solarminer-gateway-code02-v0.6.9-candidate
-        run: node --test tools/solarminer_intelligence_mcp/server.test.mjs tools/solarminer_intelligence_mcp/agent-service.test.mjs tools/solarminer_intelligence_mcp/sdk-diagnostics.test.mjs
+        run: node --test tools/solarminer_intelligence_mcp/server.test.mjs tools/solarminer_intelligence_mcp/scheduled-analysis-policy.test.mjs tools/solarminer_intelligence_mcp/agent-service.test.mjs tools/solarminer_intelligence_mcp/sdk-diagnostics.test.mjs
 
       - name: Verify the pinned OpenClaude SDK with the production Node runtime
         uses: actions/setup-node@v4
@@ -192,8 +197,8 @@ jobs:
         run: |
           set -euxo pipefail
           SDK_ROOT="$(mktemp -d)"
-          npm install --prefix "$SDK_ROOT" --omit=dev --no-audit --no-fund \
-            '@twigpine/openclaude@0.36.0' '@modelcontextprotocol/sdk@1.32.1' '@anthropic-ai/sdk@0.137.0'
+          cp packaging/intelligence-runtime/package.json packaging/intelligence-runtime/package-lock.json "$SDK_ROOT/"
+          timeout --signal=TERM --kill-after=30s 600s npm ci --prefix "$SDK_ROOT" --omit=dev --no-audit --no-fund
           node tools/solarminer_intelligence_mcp/patch-openclaude-sdk-errors.mjs \
             "$SDK_ROOT/node_modules/@twigpine/openclaude/dist/sdk.mjs"
           node --input-type=module - "$SDK_ROOT/node_modules/@twigpine/openclaude/dist/sdk.mjs" <<'NODE'
@@ -203,6 +208,8 @@ jobs:
           assert.equal(typeof sdk.query, 'function');
           console.log('Pinned OpenClaude SDK imported with the production Node runtime.');
           NODE
+          timeout --signal=TERM --kill-after=10s 120s node tools/solarminer_intelligence_mcp/openclaude-ollama-contract.mjs \
+            "$SDK_ROOT/node_modules/@twigpine/openclaude/dist/sdk.mjs"
 
       - name: Check packaged PWA syntax
         working-directory: solarminer-gateway-code02-v0.6.9-candidate/web/pwa

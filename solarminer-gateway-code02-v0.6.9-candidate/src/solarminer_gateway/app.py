@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.297"
+PACKAGE_VERSION = "0.6.298"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -3760,6 +3760,79 @@ def intelligence_analysis_schedule(
                                for row in recorded]}
 
 
+@app.get("/api/v1/intelligence/analysis-status")
+def intelligence_analysis_status(
+    session: dict[str, Any] = Depends(require_permission("manage_gateway")),
+) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    observed_at = now.isoformat()
+    with db() as conn:
+        _owner_intelligence_session(conn, session)
+        rows = conn.execute("SELECT topic_id,enabled FROM intelligence_analysis_settings").fetchall()
+        last = conn.execute("SELECT topic_id,status,created_at,error_code FROM intelligence_analysis_runs "
+                            "ORDER BY created_at DESC,id DESC LIMIT 1").fetchone()
+        audit(conn, session["user_id"], "intelligence.analysis_status.read", "scheduled_analyses", "success")
+    enabled = {row["topic_id"]: bool(row["enabled"]) for row in rows}
+    next_slot = None
+    candidates: list[tuple[datetime, str, str, str]] = []
+    for topic_id, (title, time_utc) in INTELLIGENCE_ANALYSIS_TOPICS.items():
+        if not enabled.get(topic_id, True):
+            continue
+        hour, minute = (int(value) for value in time_utc.split(":"))
+        for day_offset in (0, 1):
+            candidate = (now + timedelta(days=day_offset)).replace(
+                hour=hour, minute=minute, second=0, microsecond=0)
+            if candidate > now:
+                candidates.append((candidate, topic_id, title, time_utc))
+                break
+    if candidates:
+        candidate, topic_id, title, time_utc = min(candidates, key=lambda item: item[0])
+        next_slot = {"topic_id": topic_id, "title": title, "time_utc": time_utc,
+                     "scheduled_for_utc": candidate.isoformat()}
+
+    agent_health: dict[str, Any] = {}
+    agent_error_type = None
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", 8765, timeout=2)
+        try:
+            connection.request("GET", "/health", headers={"Accept": "application/json"})
+            response = connection.getresponse()
+            agent_health = json.loads(response.read(8192).decode("utf-8")) if response.status == 200 else {}
+        finally:
+            connection.close()
+        if response.status != 200 or not isinstance(agent_health, dict):
+            agent_health = {}
+            agent_error_type = "AgentHealthUnavailable"
+    except (OSError, ValueError, TypeError, TimeoutError, http.client.HTTPException) as exc:
+        agent_health = {}
+        agent_error_type = type(exc).__name__
+
+    raw_scheduler = agent_health.get("scheduler") if isinstance(agent_health.get("scheduler"), dict) else {}
+    allowed_states = {"starting", "checking", "standby", "running", "error"}
+    scheduler = {
+        "state": raw_scheduler.get("state") if raw_scheduler.get("state") in allowed_states else "unavailable",
+        "last_check_at": raw_scheduler.get("last_check_at") if isinstance(raw_scheduler.get("last_check_at"), str) else None,
+        "last_successful_check_at": raw_scheduler.get("last_successful_check_at") if isinstance(raw_scheduler.get("last_successful_check_at"), str) else None,
+        "last_run_at": raw_scheduler.get("last_run_at") if isinstance(raw_scheduler.get("last_run_at"), str) else None,
+        "last_error_code": raw_scheduler.get("last_error_code") if isinstance(raw_scheduler.get("last_error_code"), str) else None,
+        "current_topic_id": raw_scheduler.get("current_topic_id") if isinstance(raw_scheduler.get("current_topic_id"), str) else None,
+        "current_scheduled_for_utc": raw_scheduler.get("current_scheduled_for_utc") if isinstance(raw_scheduler.get("current_scheduled_for_utc"), str) else None,
+        "analysis_started_at": raw_scheduler.get("analysis_started_at") if isinstance(raw_scheduler.get("analysis_started_at"), str) else None,
+    }
+    if scheduler["state"] == "unavailable" and agent_health:
+        scheduler["state"] = "starting"
+    last_analysis = None
+    if last:
+        last_analysis = {"topic_id": last["topic_id"],
+                         "title": INTELLIGENCE_ANALYSIS_TOPICS.get(last["topic_id"], (last["topic_id"], ""))[0],
+                         "status": last["status"], "created_at": last["created_at"],
+                         "error_code": last["error_code"]}
+    return {"observed_at": observed_at,
+            "agent_state": "available" if agent_health.get("configured") is True else "starting" if agent_health else "unavailable",
+            "agent_error_type": agent_error_type, "scheduler": scheduler,
+            "next_analysis": next_slot, "last_analysis": last_analysis}
+
+
 @app.post("/api/v1/intelligence/analyses", status_code=201)
 def intelligence_analysis_create(
     payload: IntelligenceAnalysisCreate,
@@ -4574,12 +4647,43 @@ def _read_intelligence_bootstrap_status() -> dict[str, Any]:
     updated_at = value.get("updated_at")
     if not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool) or updated_at < 0:
         raise OSError("intelligence_bootstrap_status_invalid")
-    if value["state"] == "running" and time.time() - updated_at > 180:
+    checkpoint_fields: dict[str, Any] = {}
+    if value.get("schema") == 1:
+        completed_stages = value.get("completed_stages")
+        if (not isinstance(completed_stages, list) or len(completed_stages) > 64 or
+                any(not isinstance(item, str) or not re.fullmatch(r"[a-z_]{1,48}", item)
+                    for item in completed_stages)):
+            raise OSError("intelligence_bootstrap_status_invalid")
+        last_completed = value.get("last_completed_stage")
+        resume_from = value.get("resume_from")
+        for item in (last_completed, resume_from):
+            if item is not None and (not isinstance(item, str) or not re.fullmatch(r"[a-z_]{1,48}", item)):
+                raise OSError("intelligence_bootstrap_status_invalid")
+        last_failure = value.get("last_failure")
+        if last_failure is not None:
+            if (not isinstance(last_failure, dict) or
+                    not isinstance(last_failure.get("stage"), str) or
+                    not re.fullmatch(r"[a-z_]{1,48}", last_failure["stage"]) or
+                    not isinstance(last_failure.get("message"), str) or len(last_failure["message"]) > 500 or
+                    not isinstance(last_failure.get("at"), (int, float))):
+                raise OSError("intelligence_bootstrap_status_invalid")
+            last_failure = {"stage": last_failure["stage"], "message": last_failure["message"],
+                            "at": last_failure["at"]}
+        checkpoint_fields = {"completed_stages": completed_stages,
+                             "last_completed_stage": last_completed,
+                             "resume_from": resume_from,
+                             "last_failure": last_failure}
+    # Ollama pulls use a long idle-read deadline and the local model smoke test
+    # has a 10-minute inference deadline without progress events. Keep both
+    # bounded operations marked running until their actual limits have passed.
+    stale_after = 960 if stage == "downloading_model" else 660 if stage == "model_smoke_test" else 180
+    if value["state"] == "running" and time.time() - updated_at > stale_after:
         return {"state": "stale", "stage": stage, "message": "A instalação deixou de atualizar o estado.",
                 "percent": percent, "downloaded_bytes": byte_values[0], "total_bytes": byte_values[1],
-                "updated_at": updated_at}
+                "updated_at": updated_at, **checkpoint_fields}
     return {"state": value["state"], "stage": stage, "message": message, "percent": percent,
-            "downloaded_bytes": byte_values[0], "total_bytes": byte_values[1], "updated_at": updated_at}
+            "downloaded_bytes": byte_values[0], "total_bytes": byte_values[1], "updated_at": updated_at,
+            **checkpoint_fields}
 
 
 @app.post("/api/v1/intelligence/ask")

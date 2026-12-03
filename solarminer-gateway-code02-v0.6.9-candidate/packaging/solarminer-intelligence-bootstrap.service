@@ -1,6 +1,6 @@
 [Unit]
-Description=Install verified SolarMiner Intelligence runtime after Tailscale and TLS readiness
-After=network-online.target tailscaled.service nginx.service solarminer-gateway.service
+Description=Install local SolarMiner Intelligence runtime and then configure Gateway integration
+After=network-online.target solarminer-gateway.service
 Wants=network-online.target
 
 [Service]
@@ -13,7 +13,6 @@ UMask=0077
 Environment=HOME=/root
 NoNewPrivileges=true
 # This root one-shot installs verified system packages (Ollama, Node, and
-# OpenClaude) after Tailscale and TLS checks. Filesystem sandboxing here would
-# block writes to /usr and /etc and fail before the runtime is installed.
-# The long-running Intelligence agent remains separately sandboxed.
+# OpenClaude). Filesystem sandboxing here would block writes to /usr and /etc
+# before the runtime is installed. The resident agent remains sandboxed.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

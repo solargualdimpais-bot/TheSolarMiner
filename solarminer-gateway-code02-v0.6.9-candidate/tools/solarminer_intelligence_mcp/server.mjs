@@ -3,10 +3,12 @@
 // authenticated root broker. This process never talks to devices or runs tests.
 import readline from 'node:readline';
 import { constants as fsConstants, openSync, readFileSync, fstatSync, closeSync } from 'node:fs';
+import { compactScheduledToolResult, isToolAllowedForScheduledTopic, toolsForScheduledTopic } from './scheduled-analysis-policy.mjs';
 
 const apiBase = (process.env.SOLARMINER_INTELLIGENCE_URL || 'https://127.0.0.1:8443/api/v1/intelligence').replace(/\/$/, '');
 const tokenFile = process.env.SOLARMINER_INTELLIGENCE_TOKEN_FILE || '/usr/share/solarminer/intelligence-mcp/service.token';
 const protocolVersion = '2024-11-05';
+const scheduledTopicId = process.env.SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC || '';
 
 function readServiceToken() {
   let fd;
@@ -39,6 +41,7 @@ const tools = [
   { name: 'solarminer_device_response_history', description: 'Read cached device state changes and confirmed/unconfirmed command outcomes to compare requested inputs with observed responses.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'solarminer_validate_intelligence_workspace', description: 'Run a fixed regression suite in the isolated checkout. Use intelligence for the MCP/agent tests and gateway-python for the complete Gateway Python regression suite. Arbitrary commands and paths are not accepted.', inputSchema: { type: 'object', properties: { suite: { type: 'string', enum: ['intelligence', 'gateway-python'] } }, required: ['suite'], additionalProperties: false } },
 ];
+const exposedTools = toolsForScheduledTopic(scheduledTopicId, tools);
 
 async function readGateway(path) {
   const token = readServiceToken();
@@ -83,8 +86,9 @@ async function validateIntelligenceWorkspace(args) {
   return payload;
 }
 
-function result(value) {
-  return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
+function result(value, toolName = '') {
+  const bounded = compactScheduledToolResult(scheduledTopicId, toolName, value);
+  return { content: [{ type: 'text', text: JSON.stringify(bounded) }], structuredContent: bounded };
 }
 
 async function dispatch(message) {
@@ -95,31 +99,35 @@ async function dispatch(message) {
   } };
   if (method === 'notifications/initialized' || method === 'notifications/cancelled') return null;
   if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
-  if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools } };
+  if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: exposedTools } };
   if (method === 'tools/call') {
     const name = params.name;
-    if (!tools.some(tool => tool.name === name)) return { jsonrpc: '2.0', id, error: { code: -32602, message: 'unknown_tool' } };
+    if (!isToolAllowedForScheduledTopic(scheduledTopicId, name) || !tools.some(tool => tool.name === name)) {
+      return { jsonrpc: '2.0', id, error: { code: -32602, message: scheduledTopicId ? 'tool_not_allowed_for_analysis_topic' : 'unknown_tool' } };
+    }
     try {
       const args = params.arguments || {};
       if (name === 'solarminer_gateway_diagnostics') {
-        return { jsonrpc: '2.0', id, result: result(await readGateway(`/diagnostics?limit=${encodeURIComponent(args.limit || 100)}`)) };
+        const limit = scheduledTopicId ? 20 : (args.limit || 100);
+        return { jsonrpc: '2.0', id, result: result(await readGateway(`/diagnostics?limit=${encodeURIComponent(limit)}`), name) };
       }
       if (name === 'solarminer_github_diagnostics') {
-        return { jsonrpc: '2.0', id, result: result(await readGateway(`/github-reports?limit=${encodeURIComponent(args.limit || 10)}`)) };
+        const limit = scheduledTopicId ? 3 : (args.limit || 10);
+        return { jsonrpc: '2.0', id, result: result(await readGateway(`/github-reports?limit=${encodeURIComponent(limit)}`), name) };
       }
       if (name === 'solarminer_validate_intelligence_workspace') {
         return { jsonrpc: '2.0', id, result: result(await validateIntelligenceWorkspace(args)) };
       }
       const snapshot = await readGateway(`/snapshot?history_hours=${encodeURIComponent(args.history_hours || 24)}`);
-      if (name === 'solarminer_device_readings') return { jsonrpc: '2.0', id, result: result(snapshot.device_engine) };
-      if (name === 'solarminer_energy_status') return { jsonrpc: '2.0', id, result: result(snapshot.energy_engine) };
-      if (name === 'solarminer_recent_events') return { jsonrpc: '2.0', id, result: result({ audit: snapshot.recent_audit, device_events: snapshot.recent_device_events }) };
-      if (name === 'solarminer_equipment_inventory') return { jsonrpc: '2.0', id, result: result(snapshot.device_inventory) };
-      if (name === 'solarminer_dps_assessment') return { jsonrpc: '2.0', id, result: result(snapshot.tuya_dps_knowledge) };
-      if (name === 'solarminer_energy_forecast_evaluation') return { jsonrpc: '2.0', id, result: result(snapshot.energy_engine) };
-      if (name === 'solarminer_update_outcomes') return { jsonrpc: '2.0', id, result: result(snapshot.update_history) };
-      if (name === 'solarminer_device_response_history') return { jsonrpc: '2.0', id, result: result(snapshot.recent_device_events) };
-      return { jsonrpc: '2.0', id, result: result(snapshot) };
+      if (name === 'solarminer_device_readings') return { jsonrpc: '2.0', id, result: result(snapshot.device_engine, name) };
+      if (name === 'solarminer_energy_status') return { jsonrpc: '2.0', id, result: result(snapshot.energy_engine, name) };
+      if (name === 'solarminer_recent_events') return { jsonrpc: '2.0', id, result: result({ audit: snapshot.recent_audit, device_events: snapshot.recent_device_events }, name) };
+      if (name === 'solarminer_equipment_inventory') return { jsonrpc: '2.0', id, result: result(snapshot.device_inventory, name) };
+      if (name === 'solarminer_dps_assessment') return { jsonrpc: '2.0', id, result: result(snapshot.tuya_dps_knowledge, name) };
+      if (name === 'solarminer_energy_forecast_evaluation') return { jsonrpc: '2.0', id, result: result(snapshot.energy_engine, name) };
+      if (name === 'solarminer_update_outcomes') return { jsonrpc: '2.0', id, result: result(snapshot.update_history, name) };
+      if (name === 'solarminer_device_response_history') return { jsonrpc: '2.0', id, result: result(snapshot.recent_device_events, name) };
+      return { jsonrpc: '2.0', id, result: result(snapshot, name) };
     } catch (error) {
       return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: String(error?.message || 'gateway_unavailable') }] } };
     }

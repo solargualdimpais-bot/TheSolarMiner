@@ -514,7 +514,12 @@ async function localModelStatus() {
   }
 }
 
-async function runAnalysis(prompt, { development = false, provider = 'ollama', diagnosticId = null, timeoutOverrideMs = null } = {}) {
+async function runAnalysis(prompt, { development = false, provider = 'ollama', diagnosticId = null,
+  timeoutOverrideMs = null, scheduledTopicId = null } = {}) {
+  if (scheduledTopicId !== null && !['readings', 'solar_forecast', 'gateway_communication',
+    'automations', 'software_quality', 'surplus_management'].includes(scheduledTopicId)) {
+    throw new Error('scheduled_analysis_topic_invalid');
+  }
   const analysisStartedAt = Date.now();
   setIntelligenceDiagnosticContext({ diagnosticId, stage: 'provider_precheck', startedAt: analysisStartedAt });
   updateRequestDiagnostic(diagnosticId, { stage: 'provider_precheck' });
@@ -564,7 +569,9 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
         model: inference.model,
         env: inference.env,
         abortController,
-        systemPrompt: development
+        systemPrompt: scheduledTopicId
+          ? `You are SolarMiner Intelligence performing the scheduled read-only evaluation for topic ${scheduledTopicId}. Use only the topic-specific read-only MCP tools exposed to you. Read the minimum relevant evidence, call each necessary source no more than once, and do not request unrelated datasets or repeat a query. Preserve source, timestamp, freshness, and unavailable/truncated markers. Never infer missing facts. Produce a concise valid JSON report with at most three concrete findings; each finding must cite evidence and may propose a code change, but must never execute changes or control devices. If evidence is insufficient, return zero findings and state why in the summary.`
+          : development
           ? 'You are SolarMiner Intelligence in an isolated source-development session. Use the read-only SolarMiner MCP tools to verify the reported problem, then make a focused code change in this checkout only when evidence supports it. Add new regression tests when useful, but do not edit existing test files, release workflows, Git metadata, signing material, or claim tests were run. After a source change, invoke solarminer_validate_intelligence_workspace with gateway-python for Gateway Python changes, intelligence for MCP/agent changes, or both when appropriate, and report the exact results. You have no shell or publication tools. Do not access or modify the live installation, database, settings, services, or devices. Report evidence, exact changed files, and validation still required. Essential energy and protection behavior must remain local and independent of the cloud model.'
           : 'You are SolarMiner Intelligence. Use only the read-only SolarMiner MCP tools. Never claim live device data when a tool marks it cached or unavailable. Compare all Gateway-reported equipment, energy-engine readings, production/consumption forecasts and history. Evaluate forecast error, bias, confidence and calibration using the Energy Engine evidence. Analyze update failures/rollbacks from persisted diagnostics. Compare device commands with later observed state, clearly distinguishing confirmed, unconfirmed and unavailable responses. Assess DPS mappings using exact product identity and source confidence; label unknowns and conflicts, never guess a physical meaning or unit. MAC/IP discovery is limited to cached inventory; do not scan the LAN. You may formulate concrete, testable software-change proposals for any engine, with evidence and regression tests, but never execute a device command, change active settings, edit production code, bypass tests/signatures/recovery, or claim a proposed algorithm is validated. Essential energy and protection behavior must remain local and independent of the cloud model.',
         // The MCP subprocess must not inherit the OpenAI credential. OpenClaude
@@ -581,6 +588,7 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
               `SOLARMINER_INTELLIGENCE_DEV_WORKSPACE=${developmentWorkspace}`,
               'SOLARMINER_INTELLIGENCE_TOKEN_FILE=/usr/share/solarminer/intelligence-mcp/service.token',
               `NODE_EXTRA_CA_CERTS=${process.env.SOLARMINER_GATEWAY_CA || '/usr/share/solarminer/intelligence-agent/gateway-ca.crt'}`,
+              ...(scheduledTopicId ? [`SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC=${scheduledTopicId}`] : []),
               process.env.SOLARMINER_NODE || process.execPath,
               process.env.SOLARMINER_MCP_SERVER || '/usr/share/solarminer/intelligence-mcp/server.mjs'],
             env: {},
@@ -700,6 +708,11 @@ const analysisTopics = [
 ];
 const sourceRepository = 'solargualdimpais-bot/TheSolarMiner';
 const processedAnalysisSlots = new Set();
+const scheduledAnalysisStatus = {
+  state: 'starting', last_check_at: null, last_successful_check_at: null,
+  last_run_at: null, last_error_code: null, current_topic_id: null,
+  current_scheduled_for_utc: null, analysis_started_at: null,
+};
 
 async function readSourceBaseCommit() {
   const response = await fetch(`https://api.github.com/repos/${sourceRepository}/commits/main`, {
@@ -770,7 +783,7 @@ async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {
     if (skipReason) throw Object.assign(new Error(skipReason), { skipReason });
     const report = await runAnalysis(
       `Executa a avaliação agendada do tema “${topic.title}” usando os relatórios, erros, dados e ferramentas disponíveis do SolarMiner. Considera apenas evidência observável; identifica fontes e datas, distingue dados atuais, históricos, em cache e indisponíveis. Não examines temas fora deste âmbito e não alteres código, configurações, serviços ou equipamentos. Devolve exclusivamente JSON válido com a forma: {"title":"...","summary":"...","findings":[{"title":"...","observed":"...","suggestion":"...","evidence":["..."],"files":["..."],"test_plan":"..."}]}. Cada finding tem de ser uma proposta concreta, sustentada por evidência, e pode haver zero propostas. Nunca inventes ficheiros, métricas ou resultados de testes.`,
-      { timeoutOverrideMs: 2 * 60 * 60 * 1000 },
+      { timeoutOverrideMs: 2 * 60 * 60 * 1000, scheduledTopicId: topic.id },
     );
     const parsed = parseScheduledReport(report.answer, topic);
     payload = { title: parsed.title, summary: parsed.summary || 'Avaliação concluída.',
@@ -797,7 +810,12 @@ async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {
 }
 
 async function runDueAnalysisSlot(now = new Date()) {
+  scheduledAnalysisStatus.state = 'checking';
+  scheduledAnalysisStatus.last_check_at = now.toISOString();
+  scheduledAnalysisStatus.last_error_code = null;
   const schedule = await loadAnalysisSchedule();
+  scheduledAnalysisStatus.state = 'standby';
+  scheduledAnalysisStatus.last_successful_check_at = new Date().toISOString();
   const recorded = new Set((Array.isArray(schedule.recorded_slots) ? schedule.recorded_slots : [])
     .map(item => `${item.topic_id}:${new Date(item.scheduled_for_utc).toISOString()}`));
   const enabled = new Map((Array.isArray(schedule.analyses) ? schedule.analyses : []).map(item => [item.id, item.enabled === true]));
@@ -810,18 +828,40 @@ async function runDueAnalysisSlot(now = new Date()) {
     if (processedAnalysisSlots.size > 48) processedAnalysisSlots.delete(processedAnalysisSlots.values().next().value);
     if (!enabled.get(topic.id)) continue;
     if (now - scheduledFor >= 2 * 60 * 60 * 1000) {
-      try { await runScheduledAnalysis(topic, scheduledFor, { skipReason: 'analysis_schedule_missed' }); }
+      try {
+        await runScheduledAnalysis(topic, scheduledFor, { skipReason: 'analysis_schedule_missed' });
+        scheduledAnalysisStatus.last_run_at = new Date().toISOString();
+      }
       catch (error) { console.error(`scheduled_analysis_skip_record_failed:${String(error?.message || 'unknown').slice(0, 80)}`); }
       continue;
     }
     if (active) {
       console.error(`scheduled_analysis_skipped_busy:${topic.id}`);
-      try { await runScheduledAnalysis(topic, scheduledFor); }
+      try {
+        await runScheduledAnalysis(topic, scheduledFor);
+        scheduledAnalysisStatus.last_run_at = new Date().toISOString();
+      }
       catch (error) { console.error(`scheduled_analysis_skip_record_failed:${String(error?.message || 'unknown').slice(0, 80)}`); }
       continue;
     }
-    try { await runScheduledAnalysis(topic, scheduledFor); }
-    catch (error) { console.error(`scheduled_analysis_failed:${topic.id}:${String(error?.message || 'unknown').slice(0, 80)}`); }
+    scheduledAnalysisStatus.state = 'running';
+    scheduledAnalysisStatus.current_topic_id = topic.id;
+    scheduledAnalysisStatus.current_scheduled_for_utc = scheduledFor.toISOString();
+    scheduledAnalysisStatus.analysis_started_at = new Date().toISOString();
+    try {
+      await runScheduledAnalysis(topic, scheduledFor);
+      scheduledAnalysisStatus.last_run_at = new Date().toISOString();
+      scheduledAnalysisStatus.state = 'standby';
+    } catch (error) {
+      const code = String(error?.message || 'scheduled_analysis_failed');
+      scheduledAnalysisStatus.state = 'error';
+      scheduledAnalysisStatus.last_error_code = /^[a-z0-9_]{1,80}$/.test(code) ? code : 'scheduled_analysis_failed';
+      console.error(`scheduled_analysis_failed:${topic.id}:${code.slice(0, 80)}`);
+    } finally {
+      scheduledAnalysisStatus.current_topic_id = null;
+      scheduledAnalysisStatus.current_scheduled_for_utc = null;
+      scheduledAnalysisStatus.analysis_started_at = null;
+    }
     return;
   }
 }
@@ -829,7 +869,12 @@ async function runDueAnalysisSlot(now = new Date()) {
 function scheduleAnalysisChecks() {
   const timer = setTimeout(async () => {
     try { await runDueAnalysisSlot(); }
-    catch (error) { console.error(`analysis_schedule_check_failed:${String(error?.message || 'unknown').slice(0, 80)}`); }
+    catch (error) {
+      const code = String(error?.message || 'analysis_schedule_check_failed');
+      scheduledAnalysisStatus.state = 'error';
+      scheduledAnalysisStatus.last_error_code = /^[a-z0-9_]{1,80}$/.test(code) ? code : 'analysis_schedule_check_failed';
+      console.error(`analysis_schedule_check_failed:${code.slice(0, 80)}`);
+    }
     finally { scheduleAnalysisChecks(); }
   }, 15000);
   timer.unref();
@@ -1011,6 +1056,7 @@ const server = http.createServer(async (request, response) => {
       openai_configured: Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_MODEL),
       configured: Boolean(process.env.SOLARMINER_INTELLIGENCE_TOKEN && local.runtime === 'available' && local.installed),
       busy: active,
+      scheduler: { ...scheduledAnalysisStatus },
     });
   }
   const diagnosticMatch = request.method === 'GET' && request.url.match(/^\/v1\/diagnostics\/([0-9a-f-]{36})$/i);

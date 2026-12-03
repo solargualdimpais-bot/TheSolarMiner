@@ -36,7 +36,18 @@ jobs:
         run: PYTHONPATH=src python -m pytest -q
       - name: Run Intelligence service tests
         working-directory: solarminer-gateway-code02-v0.6.9-candidate/tools/solarminer_intelligence_mcp
-        run: node --test agent-service.test.mjs
+        run: node --test agent-service.test.mjs scheduled-analysis-policy.test.mjs
+      - name: Verify the pinned OpenClaude and Ollama request contract
+        working-directory: solarminer-gateway-code02-v0.6.9-candidate
+        run: |
+          set -euxo pipefail
+          SDK_ROOT="$(mktemp -d)"
+          cp packaging/intelligence-runtime/package.json packaging/intelligence-runtime/package-lock.json "$SDK_ROOT/"
+          timeout --signal=TERM --kill-after=30s 600s npm ci --prefix "$SDK_ROOT" --omit=dev --no-audit --no-fund
+          node tools/solarminer_intelligence_mcp/patch-openclaude-sdk-errors.mjs \
+            "$SDK_ROOT/node_modules/@twigpine/openclaude/dist/sdk.mjs"
+          timeout --signal=TERM --kill-after=10s 120s node tools/solarminer_intelligence_mcp/openclaude-ollama-contract.mjs \
+            "$SDK_ROOT/node_modules/@twigpine/openclaude/dist/sdk.mjs"
       - name: Run embedded PWA tests
         working-directory: solarminer-gateway-code02-v0.6.9-candidate/web/pwa
         run: node --test tests/*.test.js

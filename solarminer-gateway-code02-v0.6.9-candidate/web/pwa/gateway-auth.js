@@ -490,6 +490,13 @@ export async function readGatewayIntelligenceReviews(limit = 10) {
 export async function readGatewayIntelligenceAnalysisSettings() {
   return gatewayApi("/api/v1/intelligence/analysis-settings");
 }
+export async function readGatewayIntelligenceAnalysisStatus() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try { return await gatewayApi("/api/v1/intelligence/analysis-status", { signal: controller.signal }); }
+  catch (error) { error.operation = "intelligence_status"; error.timeoutMs = 5000; throw error; }
+  finally { clearTimeout(timer); }
+}
 export async function saveGatewayIntelligenceAnalysisSettings(analyses) {
   return gatewayApi("/api/v1/intelligence/analysis-settings", { method: "PUT", body: { analyses } });
 }

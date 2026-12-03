@@ -5,6 +5,7 @@ import { renderAutomationsPage, renderSolarProductionPage, renderDemoAdminPanel,
 const PWA_INVITE_LANDING_URL = "https://solargualdimpais-bot.github.io/TheSolarMiner/";
 import { GatewayConnectionManager, CONNECTION_STATES, validateGatewayUrl, classifyEndpoint, inferHostedGatewayEndpoint, buildInviteLandingUrl, readInviteLandingHash, parseInviteQr, PRESENCE_API_STATUS, storeGatewayProbeDiagnostics, takeGatewayProbeDiagnostics, acknowledgeGatewayProbeDiagnostics } from "./gateway-connection.js";
 import { isHeicPhoto } from "./photo-format.js";
+import { readGatewayIntelligenceAnalysisStatus } from "./gateway-auth.js";
 import { addFavoriteId, normalizeFavoriteIds, reorderFavoriteIds } from "./favorite-list.js";
 import { homeCacheKey, readHomeDisplayCache, writeHomeDisplayCache } from "./home-startup-cache.js";
 import { bootstrapGatewayOwner, readGatewayBootstrapStatus, loginGateway, loginGatewayWithPassword, redeemGatewayInvite, sessionInfo, createGatewayInvite, listGatewayInvites, revokeGatewayInvite, listGatewayUsers, updateGatewayUserRole, updateGatewayUserStatus, logoutGateway, readGatewayEnergy, readGatewaySiteProfile, saveGatewaySiteProfile, saveGatewaySitePhoto, saveGatewayEnergyEngineConfig, readGatewayEnergyEngineConfig, readGatewayUserAutomations, createGatewayUserAutomation, updateGatewayUserAutomation, deleteGatewayUserAutomation, dryRunGatewayUserAutomation, presenceInfo, checkGatewayUpdate, readGatewayUpdateSource, readGatewayUpdateStatus, applyGatewayUpdate, readGatewayTailscale, readGatewayConsole, readGatewayIntelligenceProvider, diagnoseGatewayIntelligenceFailure, startGatewayIntelligenceBootstrap, saveGatewayIntelligenceProvider, revokeGatewayIntelligenceProvider, readGatewayIntelligenceReviews, readGatewayIntelligenceAnalysisSettings, saveGatewayIntelligenceAnalysisSettings, decideGatewayIntelligenceProposal, createGatewayIntelligenceUpdateBatch, readGatewayIntelligenceUpdateBatch, readGatewayDiagnosticsUpload, saveGatewayDiagnosticsUploadToken, disableGatewayDiagnosticsUpload, sendGatewayDiagnosticsReport, setGatewayWatchdogEnabled, reportGatewayClientDiagnostics, readGatewayTerminalDiagnostics, openGatewayTerminalSocket, configureGatewayTailscale, startGatewayTailscale, readGatewayHardwareIntegrationConfig, readGatewayHardwareProvider, saveGatewayHardwareIntegrationConfig, syncGatewayTuyaDevices, syncGatewayTuyaSubdevices, previewGatewayTuyaProductImport, applyGatewayTuyaProductImport, saveGatewayTuyaProductMetadata, controlGatewayAntminer, testGatewayAntminerControl, readGatewayAntminerManagement, writeGatewayAntminerManagement, controlGatewayTuyaSwitch, controlGatewayTuyaLevel, controlGatewayTuyaSetting, saveGatewayTuyaProductDpsDescription, saveGatewayTuyaPidDpsMap, readGatewayDeviceCards, saveGatewayDeviceCard, readGatewayTuyaDeviceEvents, runGatewayTuyaLanDiagnostics, testGatewayTuyaLanReachability, discoverGatewayTuyaLanDevices, scanGatewayLocalNetwork, readGatewayDeviceInventory, readGatewaySmartProductCatalog, readGatewayShellyProductProfiles, readGatewayShellyDevices, discoverGatewayShellyDevices, registerGatewayShellyDevice, renameGatewayShellyDevice, readGatewayShellySettings, saveGatewayShellySettings, registerGatewayShellyBluDevice, discoverGatewayShellyBluDevices, controlGatewayShellySwitch, controlGatewayShellyLight, applyGatewayLocalNetworkMatches, saveGatewayLocalNetworkDevice, readGatewayDeyeCloudStations, importGatewayDeyeCloudHistory, readGatewayTeslaEvConfig, startGatewayTeslaOAuth, completeGatewayTeslaOAuth, saveGatewayTeslaRelay, saveGatewayTeslaEvConfig, readGatewayTeslaEvCharging, readGatewayTeslaLocalPresence } from "./gateway-auth.js";
@@ -3439,6 +3440,7 @@ const hardwarePanel = $("#gateway-hardware-management");
 let activeOwnerTab = "access";
 let activeOwnerDevice = "deye";
 let intelligenceStatusTimer = null;
+let intelligenceAnalysisStatusTimer = null;
 let activeIntelligenceTab = "ollama";
 const intelligenceProposalCache = new Map();
 function selectOwnerTab(name) {
@@ -3472,6 +3474,10 @@ document.querySelector(".owner-tabs")?.addEventListener("click", event => {
     } else if (intelligenceStatusTimer !== null) {
       window.clearInterval(intelligenceStatusTimer);
       intelligenceStatusTimer = null;
+      if (intelligenceAnalysisStatusTimer !== null) {
+        window.clearInterval(intelligenceAnalysisStatusTimer);
+        intelligenceAnalysisStatusTimer = null;
+      }
     }
   }
 });
@@ -3487,7 +3493,14 @@ document.querySelector("#gateway-intelligence-management")?.addEventListener("cl
   document.querySelectorAll("[data-intelligence-panel]").forEach(panel => {
     panel.hidden = panel.dataset.intelligencePanel !== activeIntelligenceTab;
   });
-  if (activeIntelligenceTab === "analyses") refreshGatewayIntelligenceAnalysisSettings();
+  if (activeIntelligenceTab === "analyses") {
+    refreshGatewayIntelligenceAnalysisSettings();
+    refreshGatewayIntelligenceAnalysisStatus();
+    if (intelligenceAnalysisStatusTimer === null) intelligenceAnalysisStatusTimer = window.setInterval(refreshGatewayIntelligenceAnalysisStatus, 15000);
+  } else if (intelligenceAnalysisStatusTimer !== null) {
+    window.clearInterval(intelligenceAnalysisStatusTimer);
+    intelligenceAnalysisStatusTimer = null;
+  }
   if (activeIntelligenceTab === "reviews") refreshGatewayIntelligenceReviews();
 });
 document.addEventListener("click", event => {
@@ -3907,8 +3920,12 @@ async function refreshGatewayIntelligenceProvider() {
       bootstrapButton.setAttribute("aria-label", running ? "Instalação dos componentes do Intelligence em curso" : "Instalar, reparar ou atualizar os componentes do Intelligence");
     }
     if (agentStatus) {
+      const lastFailure = bootstrap.last_failure && typeof bootstrap.last_failure === "object"
+        ? ` Última falha em ${String(bootstrap.last_failure.stage || "etapa desconhecida").replace(/_/g, " ")}: ${String(bootstrap.last_failure.message || "sem detalhe").slice(0, 240)}` : "";
+      const resumedFrom = typeof bootstrap.resume_from === "string"
+        ? ` A retomar a partir da etapa ${bootstrap.resume_from.replace(/_/g, " ")}.` : "";
       const bootstrapDetail = bootstrap.state && bootstrap.state !== "completed" && bootstrap.state !== "not_started"
-        ? ` Bootstrap: ${bootstrap.state}, etapa ${String(bootstrap.stage || "unknown").replace(/_/g, " ")}. ${bootstrap.message || ""}` : "";
+        ? ` Bootstrap: ${bootstrap.state}, etapa ${String(bootstrap.stage || "unknown").replace(/_/g, " ")}. ${bootstrap.message || ""}${resumedFrom}${lastFailure}` : lastFailure;
       agentStatus.textContent = `${agentState}.${bootstrapDetail}`;
     }
     const bytes = value => Number.isFinite(value) ? `${(value / (1024 ** 3)).toFixed(2)} GB` : null;
@@ -3919,7 +3936,11 @@ async function refreshGatewayIntelligenceProvider() {
       const stageText = bootstrap.message || (bootstrap.state === "not_started" ? "A instalação ainda não começou." : "Sem detalhe de instalação.");
       const transferText = amount && total ? ` ${amount} de ${total} recebidos${percent === null ? "" : ` (${percent}%)`}.`
         : percent !== null ? ` ${percent}% concluído.` : "";
-      downloadStatus.textContent = `Estado: ${bootstrap.state || "desconhecido"} · Etapa: ${stage}. ${stageText}${transferText}`;
+      const checkpointText = typeof bootstrap.last_completed_stage === "string"
+        ? ` Última etapa validada: ${bootstrap.last_completed_stage.replace(/_/g, " ")}.` : "";
+      const failureText = bootstrap.last_failure && typeof bootstrap.last_failure === "object"
+        ? ` Última falha (${String(bootstrap.last_failure.stage || "etapa desconhecida").replace(/_/g, " ")}): ${String(bootstrap.last_failure.message || "sem detalhe").slice(0, 240)}` : "";
+      downloadStatus.textContent = `Estado: ${bootstrap.state || "desconhecido"} · Etapa: ${stage}. ${stageText}${transferText}${checkpointText}${failureText}`;
     }
     if (progress) {
       progress.hidden = percent === null || ["not_started", "completed", "unavailable"].includes(bootstrap.state);
@@ -4027,6 +4048,60 @@ async function refreshGatewayIntelligenceAnalysisSettings() {
     }
   } catch (error) { output.textContent = `Não foi possível carregar as análises: ${error.message}`; }
 }
+function intelligenceUtcTime(value, includeDate = false) {
+  if (typeof value !== "string") return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const options = { timeZone: "UTC", hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+  if (includeDate) { options.day = "2-digit"; options.month = "2-digit"; }
+  return new Intl.DateTimeFormat("pt-PT", options).format(date) + " UTC";
+}
+async function refreshGatewayIntelligenceAnalysisStatus() {
+  const output = $("#gateway-intelligence-analysis-status");
+  if (!output || !sessionInfo().authenticated || sessionInfo().user?.role !== "owner") return;
+  try {
+    const result = await readGatewayIntelligenceAnalysisStatus();
+    const scheduler = result.scheduler || {}, next = result.next_analysis, last = result.last_analysis;
+    const confirmedAt = intelligenceUtcTime(result.observed_at);
+    const lastText = last
+      ? " Última avaliação: " + last.title + " · " +
+        (last.status === "failed" ? "falhou" : last.status === "skipped" ? "ignorada" : last.status === "no_findings" ? "sem sugestões" : "concluída") +
+        ", " + intelligenceUtcTime(last.created_at, true) + "."
+      : " Ainda não há avaliações registadas.";
+    const topics = {
+      readings: "Qualidade e continuidade das leituras",
+      solar_forecast: "Precisão da previsão solar",
+      gateway_communication: "Comunicação e desempenho do Gateway",
+      automations: "Fiabilidade dos automatismos",
+      software_quality: "Qualidade do software e regressões",
+      surplus_management: "Gestão de excedentes e autoconsumo",
+    };
+    if (scheduler.state === "running") {
+      const current = topics[scheduler.current_topic_id] || "uma avaliação";
+      const started = intelligenceUtcTime(scheduler.analysis_started_at);
+      output.textContent = "A analisar: " + current + (started ? " desde " + started : "") +
+        ". Contacto confirmado às " + confirmedAt + "." + lastText;
+    } else if (scheduler.state === "standby") {
+      output.textContent = "Intelligence ativo e em espera. " +
+        (next ? "Próxima análise: " + next.title + ", às " + next.time_utc + " UTC." : "Todas as análises estão desligadas.") +
+        " Confirmação às " + confirmedAt + "." + lastText;
+    } else if (scheduler.state === "error") {
+      output.textContent = "O agente respondeu, mas a consulta da agenda falhou" +
+        (scheduler.last_error_code ? " (" + scheduler.last_error_code + ")" : "") +
+        ". Última confirmação às " + confirmedAt + "." + lastText;
+    } else if (scheduler.state === "checking" || scheduler.state === "starting") {
+      const checkedAt = intelligenceUtcTime(scheduler.last_check_at);
+      output.textContent = "Agente contactado; a confirmar a agenda" +
+        (checkedAt ? " desde " + checkedAt : "") + ". Resposta do Gateway às " + confirmedAt + "." + lastText;
+    } else {
+      output.textContent = "Não foi possível confirmar se o agente está ativo" +
+        (result.agent_error_type ? " (" + result.agent_error_type + ")" : "") +
+        ". Última consulta ao Gateway às " + confirmedAt + "." + lastText;
+    }
+  } catch {
+    output.textContent = "Estado do Intelligence indisponível: a PWA não conseguiu confirmar a resposta do Gateway.";
+  }
+}
 $("#gateway-intelligence-analysis-settings")?.addEventListener("change", async event => {
   const input = event.target.closest("input[data-analysis-id]"); if (!input) return;
   const toggles = [...event.currentTarget.querySelectorAll("input[data-analysis-id]")];
@@ -4034,7 +4109,7 @@ $("#gateway-intelligence-analysis-settings")?.addEventListener("change", async e
   toggles.forEach(item => { item.disabled = true; });
   try { await saveGatewayIntelligenceAnalysisSettings(analyses); }
   catch (error) { input.checked = !input.checked; await showOperationResult("Análises", error.message); }
-  finally { toggles.forEach(item => { item.disabled = false; }); }
+  finally { toggles.forEach(item => { item.disabled = false; }); refreshGatewayIntelligenceAnalysisStatus(); }
 });
 function updateIntelligenceApplyButton() {
   const button = $("#gateway-intelligence-apply-selected"); if (!button) return;
