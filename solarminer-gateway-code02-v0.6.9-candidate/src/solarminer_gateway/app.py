@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.299"
+PACKAGE_VERSION = "0.6.300"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -4225,7 +4225,7 @@ def intelligence_provider_status(
         mark("openai_configuration", state="degraded", error=exc)
     else:
         openai_error_type = None
-    local_state: dict[str, Any] = {"runtime": "unavailable", "installed": False,
+    local_state: dict[str, Any] = {"runtime": "unavailable", "installed": None,
                                    "loaded": False, "working": False, "model": "qwen3.5:9b-q4_K_M"}
     agent_state = "unavailable"
     # The Gateway runs as `solarminer`, while the Node/OpenClaude tree is
@@ -4235,7 +4235,7 @@ def intelligence_provider_status(
     # failed. A successful local agent health response proves Node started and
     # imported its OpenClaude SDK; otherwise keep both states unknown.
     installation: dict[str, bool | None] = {"node": None, "openclaude": None,
-                                            "ollama": None, "model": False}
+                                            "ollama": None, "model": None}
     mark("ollama_binary_detection")
     try:
         installation["ollama"] = _intelligence_ollama_binary_installed()
@@ -4287,6 +4287,7 @@ def intelligence_provider_status(
                     (item.get("name") == expected_model or item.get("model") == expected_model)
                     for item in models
                 )
+                local_state["installed"] = installation["model"]
     except (OSError, ValueError, TypeError, TimeoutError, http.client.HTTPException) as exc:
         reason = "ollama_runtime_type_error" if isinstance(exc, TypeError) else "ollama_runtime_request_failed"
         mark("ollama_runtime", state="degraded", error=exc, reason=reason)

@@ -20,6 +20,11 @@ cp "$ROOT/packaging/solarminer-update-apply" "$STAGE/usr/sbin/solarminer-update-
 cp "$ROOT/packaging/solarminer-intelligence-bootstrap" "$STAGE/usr/sbin/solarminer-intelligence-bootstrap"
 cp "$ROOT/packaging/intelligence-runtime/package.json" "$STAGE/usr/share/solarminer/intelligence-agent/npm-runtime/package.json"
 cp "$ROOT/packaging/intelligence-runtime/package-lock.json" "$STAGE/usr/share/solarminer/intelligence-agent/npm-runtime/package-lock.json"
+RUNTIME_NODE_MODULES="$ROOT/packaging/intelligence-runtime/node_modules"
+[ -x "$RUNTIME_NODE_MODULES/.bin/openclaude" ] || { echo "Pinned OpenClaude dependencies are not installed; run npm ci with the runtime lockfile before building." >&2; exit 1; }
+tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+  -cJf "$STAGE/usr/share/solarminer/intelligence-agent/npm-runtime/openclaude-node-modules.tar.xz" \
+  -C "$ROOT/packaging/intelligence-runtime" node_modules
 cp "$ROOT/packaging/solarminer-ensure-nmap" "$STAGE/usr/sbin/solarminer-ensure-nmap"
 cp "$ROOT/packaging/solarminer-intelligence-test-runner" "$STAGE/usr/sbin/solarminer-intelligence-test-runner"
 cp "$ROOT/packaging/solarminer-intelligence-bootstrap.service" "$STAGE/lib/systemd/system/solarminer-intelligence-bootstrap.service"
@@ -171,6 +176,7 @@ cp "$ROOT/docs/CHANGELOG_V06137.md" "$STAGE/usr/share/doc/solarminer-gateway/CHA
 cp "$ROOT/docs/CHANGELOG_V06265.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V06265.md"
 cp "$ROOT/docs/CHANGELOG_V06266.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V06266.md"
 cp "$ROOT/docs/CHANGELOG_V06268.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V06268.md"
+cp "$ROOT/docs/CHANGELOG_V06300.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V06300.md"
 cp "$ROOT/docs/SOURCE_PROVENANCE.md" "$STAGE/usr/share/doc/solarminer-gateway/SOURCE_PROVENANCE.md"
 cp "$ROOT/packaging/catalog/catalog.json" "$STAGE/usr/share/solarminer/catalog.json"
 cp "$ROOT/packaging/catalog/catalog.sig" "$STAGE/usr/share/solarminer/catalog.sig"
@@ -190,6 +196,9 @@ esac
 # dpkg-deb does not synthesize it from this package's control file, so calculate
 # a conservative payload size while the complete staging tree is available.
 INSTALLED_SIZE=$(du -sk --exclude=DEBIAN "$STAGE" | awk '{print $1}')
+RUNTIME_NODE_MODULES_KB=$(du -sk "$RUNTIME_NODE_MODULES" | awk '{print $1}')
+case "$RUNTIME_NODE_MODULES_KB" in ''|*[!0-9]*) echo "Invalid OpenClaude runtime size" >&2; exit 1 ;; esac
+INSTALLED_SIZE=$((INSTALLED_SIZE + RUNTIME_NODE_MODULES_KB))
 case "$INSTALLED_SIZE" in
   ''|*[!0-9]*) echo "Invalid computed Installed-Size" >&2; exit 1 ;;
 esac

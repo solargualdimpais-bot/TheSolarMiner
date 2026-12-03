@@ -140,6 +140,20 @@ def test_openclaude_npm_ci_converts_attempt_timeout_to_explicit_failure(tmp_path
     assert "30-minute attempt timeout" in log_path.read_text(encoding="utf-8")
 
 
+def test_openclaude_runtime_is_installed_from_signed_local_bundle_when_available():
+    bootstrap = (ROOT / "packaging" / "solarminer-intelligence-bootstrap").read_text(encoding="utf-8")
+    builder = (ROOT / "packaging" / "build-deb.sh").read_text(encoding="utf-8")
+    workflow = (ROOT.parent / ".github" / "workflows" / "gateway-release.yml").read_text(encoding="utf-8")
+
+    assert 'openclaude-node-modules.tar.xz' in bootstrap
+    assert 'tar --extract --xz --file "$BUNDLED_NODE_MODULES"' in bootstrap
+    assert 'npm ci OpenClaude/MCP falhou após três tentativas' in bootstrap
+    assert 'openclaude-node-modules.tar.xz' in builder
+    assert 'RUNTIME_NODE_MODULES_KB=$(du -sk "$RUNTIME_NODE_MODULES"' in builder
+    assert 'npm ci --prefix "$SDK_ROOT"' in workflow
+    assert '"$PWD/packaging/intelligence-runtime"' in workflow
+
+
 def test_ollama_model_pull_retries_a_dropped_stream_and_finishes_from_cached_layers(tmp_path):
     state_path = tmp_path / "bootstrap-status.json"
     attempts = []

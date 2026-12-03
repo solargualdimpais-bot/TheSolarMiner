@@ -42,9 +42,13 @@ async function unusedPort() {
   return port;
 }
 
-async function startMockOllama(t, { installed = true } = {}) {
+async function startMockOllama(t, { installed = true, psUnavailable = false } = {}) {
   const model = 'qwen3.5:9b-q4_K_M';
   const server = http.createServer((request, response) => {
+    if (request.url === '/api/ps' && psUnavailable) {
+      response.destroy();
+      return;
+    }
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify(request.url === '/api/ps' ? { models: [] } :
       { models: installed ? [{ name: model, model }] : [] }));
@@ -54,6 +58,34 @@ async function startMockOllama(t, { installed = true } = {}) {
   t.after(() => new Promise(resolve => server.close(resolve)));
   return `http://127.0.0.1:${server.address().port}/v1`;
 }
+
+test('health keeps the model installed when the loaded-model query fails', async t => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'solarminer-intelligence-ollama-status-'));
+  const port = await unusedPort();
+  const sdkPath = path.join(temp, 'unused-sdk.mjs');
+  await writeFile(sdkPath, 'export async function* query() {}\n');
+  const ollamaBase = await startMockOllama(t, { psUnavailable: true });
+  const child = spawn(process.execPath, [service], {
+    env: { ...process.env, SOLARMINER_OPENCLAUDE_SDK: sdkPath,
+      SOLARMINER_INTELLIGENCE_PORT: String(port), SOLARMINER_INTELLIGENCE_STATE: path.join(temp, 'state'),
+      SOLARMINER_INTELLIGENCE_TOKEN: 'gateway-service-test-token-12345678901234567890',
+      SOLARMINER_OLLAMA_BASE_URL: ollamaBase },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  child.testStderr = '';
+  child.stderr.on('data', data => { child.testStderr += data.toString(); });
+  t.after(async () => {
+    child.kill();
+    if (child.exitCode === null && child.signalCode === null) await once(child, 'exit').catch(() => {});
+    await rm(temp, { recursive: true, force: true });
+  });
+
+  const health = await waitForHealth(port, child);
+  assert.equal(health.ollama.runtime, 'available');
+  assert.equal(health.ollama.installed, true);
+  assert.equal(health.ollama.loaded, false);
+  assert.equal(health.configured, true);
+});
 
 async function waitForHealth(port, child) {
   const until = Date.now() + 10000;
