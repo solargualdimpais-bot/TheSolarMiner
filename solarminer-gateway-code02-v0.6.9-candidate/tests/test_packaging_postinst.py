@@ -152,13 +152,24 @@ def test_intelligence_bootstrap_can_retry_partial_install_and_apply_pinned_compo
 
 
 def test_openclaude_ollama_sdk_pin_matches_real_sdk_release_contract_test():
+    import json
+
     root = Path(__file__).parents[1]
     bootstrap = (root / "packaging" / "solarminer-intelligence-bootstrap").read_text(encoding="utf-8")
     workflow = (root.parent / ".github" / "workflows" / "gateway-release.yml").read_text(encoding="utf-8")
+    runtime_package = json.loads((root / "packaging" / "intelligence-runtime" / "package.json").read_text(encoding="utf-8"))
+    runtime_lock = json.loads((root / "packaging" / "intelligence-runtime" / "package-lock.json").read_text(encoding="utf-8"))
     contract_test = root / "tools" / "solarminer_intelligence_mcp" / "openclaude-ollama-contract.mjs"
 
+    assert runtime_package["dependencies"] == {
+        "@anthropic-ai/sdk": "0.137.0",
+        "@modelcontextprotocol/sdk": "1.32.1",
+        "@twigpine/openclaude": "0.36.0",
+    }
+    for package, version in runtime_package["dependencies"].items():
+        assert runtime_lock["packages"][f"node_modules/{package}"]["version"] == version
+    assert "npm ci --prefix \"$SDK_ROOT\"" in workflow
     assert "OPENCLAUDE_VERSION=0.36.0" in bootstrap
-    assert "@twigpine/openclaude@0.36.0" in workflow
     assert "patch-openclaude-sdk-errors.mjs" in bootstrap
     assert "error_message" in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
     assert "LogsDirectory=solarminer-intelligence" in (root / "packaging" / "solarminer-intelligence.service").read_text(encoding="utf-8")
