@@ -556,7 +556,7 @@ def test_provider_status_reports_invalid_ollama_tags_schema_without_failing_the_
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["installation"]["ollama"] is True
-    assert payload["installation"]["model"] is False
+    assert payload["installation"]["model"] is None
     assert payload["diagnostic"]["state"] == "degraded"
     assert payload["diagnostic"]["error_type"] == "TypeError"
     assert payload["diagnostic"]["error_reason"] == "ollama_tags_response_invalid"

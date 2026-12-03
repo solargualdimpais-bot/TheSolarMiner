@@ -3884,7 +3884,7 @@ async function refreshGatewayIntelligenceProvider() {
     const bootstrap = state.bootstrap || {};
     const installed = state.installation || {};
     if (ollamaInstallation) ollamaInstallation.textContent = `Ollama: ${installed.ollama === true ? (local.runtime === "available" ? "instalado e a responder" : "instalado; serviço sem resposta") : installed.ollama === false ? "executável não encontrado" : "estado de instalação desconhecido; ver diagnóstico abaixo"}.`;
-    if (modelInstallation) modelInstallation.textContent = `Modelo local: ${installed.ollama === true ? (installed.model ? "instalado" : "não instalado") : "não foi possível confirmar porque o estado do Ollama não está confirmado"}.`;
+    if (modelInstallation) modelInstallation.textContent = `Modelo local: ${installed.model === true ? "instalado" : installed.model === false ? "não instalado" : "não foi possível confirmar porque a API/lista de modelos do Ollama não respondeu validamente"}.`;
     if (agentInstallation) agentInstallation.textContent = `OpenClaude: ${installed.openclaude === true ? "instalado" : installed.openclaude === false ? "não instalado" : "estado desconhecido"}; Node: ${installed.node === true ? "instalado" : installed.node === false ? "não instalado" : "estado desconhecido"}.`;
     if (systemDiagnostics) {
       const diagnostics = state.system_diagnostics || {};
