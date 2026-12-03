@@ -1,0 +1,45 @@
+name: Validate Intelligence proposal
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/intelligence-proposal-validation.yml"
+      - "solarminer-gateway-code02-v0.6.9-candidate/**"
+      - "the-solar-miner-pwa-v0.5.7-candidate/**"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Intelligence proposal / tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out proposed revision
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Install Gateway test dependencies
+        run: python -m pip install pytest 'fastapi==0.115.11' uvicorn argon2-cffi cryptography 'qrcode[pil]' httpx 'pydantic==2.10.6' requests
+      - name: Run Gateway tests
+        working-directory: solarminer-gateway-code02-v0.6.9-candidate
+        run: PYTHONPATH=src python -m pytest -q
+      - name: Run Intelligence service tests
+        working-directory: solarminer-gateway-code02-v0.6.9-candidate/tools/solarminer_intelligence_mcp
+        run: node --test agent-service.test.mjs
+      - name: Run embedded PWA tests
+        working-directory: solarminer-gateway-code02-v0.6.9-candidate/web/pwa
+        run: node --test tests/*.test.js
+      - name: Run standalone PWA tests
+        working-directory: the-solar-miner-pwa-v0.5.7-candidate
+        run: node --test tests/*.test.js

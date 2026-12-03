@@ -126,6 +126,10 @@ test('resident agent authenticates requests, persists sessions and only allows t
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: 'test' }),
   });
   assert.equal(unauthorized.status, 401);
+  const unauthorizedApply = await fetch(`http://127.0.0.1:${port}/v1/apply-proposals`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+  });
+  assert.equal(unauthorizedApply.status, 401);
 
   const headers = { authorization: 'Bearer local-agent-test-token-12345678901234567890', 'content-type': 'application/json' };
   const invalid = await fetch(`http://127.0.0.1:${port}/v1/analyze`, {
@@ -604,7 +608,7 @@ export async function* query({ options }) {
   assert.equal(auditRequests[0].path, 'src/engine.py');
 });
 
-test('scheduled daily review requires the local credential and stores a proposal-only report', async t => {
+test('scheduled analysis replaces the five-minute daily review and the old endpoint is absent', async t => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'solarminer-intelligence-review-'));
   const port = await unusedPort();
   const auditPort = await unusedPort();
@@ -617,7 +621,7 @@ test('scheduled daily review requires the local credential and stores a proposal
     for await (const chunk of request) chunks.push(chunk);
     requests.push({ url: request.url, authorization: request.headers.authorization,
       body: Buffer.concat(chunks).toString('utf8') });
-    response.writeHead(request.url.endsWith('/reviews') ? 201 : 201, { 'content-type': 'application/json' });
+    response.writeHead(201, { 'content-type': 'application/json' });
     response.end('{"status":"recorded"}');
   });
   auditServer.listen(auditPort, '127.0.0.1');
@@ -639,15 +643,19 @@ test('scheduled daily review requires the local credential and stores a proposal
     auditServer.close(); await rm(temp, { recursive: true, force: true });
   });
   await waitForHealth(port, child);
-  const denied = await fetch(`http://127.0.0.1:${port}/v1/review`, { method: 'POST' });
-  assert.equal(denied.status, 401);
   const response = await fetch(`http://127.0.0.1:${port}/v1/review`, { method: 'POST',
     headers: { authorization: 'Bearer local-agent-test-token-12345678901234567890' } });
-  assert.equal(response.status, 201, await response.text());
-  const review = requests.find(request => request.url === '/api/v1/intelligence/reviews');
-  assert.ok(review);
-  assert.equal(review.authorization, 'Bearer gateway-service-test-token-12345678901234567890');
-  assert.equal(JSON.parse(review.body).review_kind, 'daily_engine_review');
-  assert.equal(JSON.parse(review.body).report_text, 'Análise baseada na ponte SolarMiner.');
+  assert.equal(response.status, 404);
+  const source = await readFile(service, 'utf8');
+  assert.match(source, /hour: 0/);
+  assert.match(source, /hour: 4/);
+  assert.match(source, /hour: 8/);
+  assert.match(source, /hour: 12/);
+  assert.match(source, /hour: 16/);
+  assert.match(source, /hour: 20/);
+  assert.match(source, /timeoutOverrideMs: 2 \* 60 \* 60 \* 1000/);
+  assert.match(source, /\/analyses/);
+  assert.doesNotMatch(source, /runScheduledReview/);
+  assert.equal(requests.length, 0);
   assert.equal(JSON.stringify(requests).includes('sk-test'), false);
 });

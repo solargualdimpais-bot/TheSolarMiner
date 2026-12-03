@@ -485,7 +485,31 @@ export async function askGatewayIntelligence(prompt, provider = "ollama") {
 }
 export async function readGatewayIntelligenceReviews(limit = 10) {
   const bounded = Math.max(1, Math.min(30, Number.isInteger(limit) ? limit : 10));
-  return gatewayApi(`/api/v1/intelligence/reviews?limit=${bounded}`);
+  return gatewayApi(`/api/v1/intelligence/analyses?limit=${bounded}`);
+}
+export async function readGatewayIntelligenceAnalysisSettings() {
+  return gatewayApi("/api/v1/intelligence/analysis-settings");
+}
+export async function saveGatewayIntelligenceAnalysisSettings(analyses) {
+  return gatewayApi("/api/v1/intelligence/analysis-settings", { method: "PUT", body: { analyses } });
+}
+export async function decideGatewayIntelligenceProposal(proposalId, decision, rejectionReason = "") {
+  if (!/^[0-9a-f-]{36}$/i.test(proposalId) || !["selected", "rejected"].includes(decision)) {
+    throw new Error("Decisão da proposta inválida.");
+  }
+  return gatewayApi(`/api/v1/intelligence/proposals/${encodeURIComponent(proposalId)}/decision`, {
+    method: "PATCH", body: { decision, rejection_reason: rejectionReason },
+  });
+}
+export async function createGatewayIntelligenceUpdateBatch(proposalIds) {
+  if (!Array.isArray(proposalIds) || proposalIds.length < 1 || proposalIds.length > 72 ||
+      proposalIds.some(id => typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id)) ||
+      new Set(proposalIds).size !== proposalIds.length) throw new Error("Seleção de propostas inválida.");
+  return gatewayApi("/api/v1/intelligence/update-batches", { method: "POST", body: { proposal_ids: proposalIds } });
+}
+export async function readGatewayIntelligenceUpdateBatch(batchId) {
+  if (typeof batchId !== "string" || !/^[0-9a-f-]{36}$/i.test(batchId)) throw new Error("Lote de atualizações inválido.");
+  return gatewayApi(`/api/v1/intelligence/update-batches/${encodeURIComponent(batchId)}`);
 }
 export async function readGatewayDiagnosticsUpload() {
   return gatewayApi("/api/v1/system/diagnostics-upload");

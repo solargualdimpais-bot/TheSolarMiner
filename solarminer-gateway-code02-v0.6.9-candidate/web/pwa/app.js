@@ -7,7 +7,7 @@ import { GatewayConnectionManager, CONNECTION_STATES, validateGatewayUrl, classi
 import { isHeicPhoto } from "./photo-format.js";
 import { addFavoriteId, normalizeFavoriteIds, reorderFavoriteIds } from "./favorite-list.js";
 import { homeCacheKey, readHomeDisplayCache, writeHomeDisplayCache } from "./home-startup-cache.js";
-import { bootstrapGatewayOwner, readGatewayBootstrapStatus, loginGateway, loginGatewayWithPassword, redeemGatewayInvite, sessionInfo, createGatewayInvite, listGatewayInvites, revokeGatewayInvite, listGatewayUsers, updateGatewayUserRole, updateGatewayUserStatus, logoutGateway, readGatewayEnergy, readGatewaySiteProfile, saveGatewaySiteProfile, saveGatewaySitePhoto, saveGatewayEnergyEngineConfig, readGatewayEnergyEngineConfig, readGatewayUserAutomations, createGatewayUserAutomation, updateGatewayUserAutomation, deleteGatewayUserAutomation, dryRunGatewayUserAutomation, presenceInfo, checkGatewayUpdate, readGatewayUpdateSource, readGatewayUpdateStatus, applyGatewayUpdate, readGatewayTailscale, readGatewayConsole, readGatewayIntelligenceProvider, diagnoseGatewayIntelligenceFailure, startGatewayIntelligenceBootstrap, saveGatewayIntelligenceProvider, revokeGatewayIntelligenceProvider, askGatewayIntelligence, readGatewayIntelligenceReviews, readGatewayDiagnosticsUpload, saveGatewayDiagnosticsUploadToken, disableGatewayDiagnosticsUpload, sendGatewayDiagnosticsReport, setGatewayWatchdogEnabled, reportGatewayClientDiagnostics, readGatewayTerminalDiagnostics, openGatewayTerminalSocket, configureGatewayTailscale, startGatewayTailscale, readGatewayHardwareIntegrationConfig, readGatewayHardwareProvider, saveGatewayHardwareIntegrationConfig, syncGatewayTuyaDevices, syncGatewayTuyaSubdevices, previewGatewayTuyaProductImport, applyGatewayTuyaProductImport, saveGatewayTuyaProductMetadata, controlGatewayAntminer, testGatewayAntminerControl, readGatewayAntminerManagement, writeGatewayAntminerManagement, controlGatewayTuyaSwitch, controlGatewayTuyaLevel, controlGatewayTuyaSetting, saveGatewayTuyaProductDpsDescription, saveGatewayTuyaPidDpsMap, readGatewayDeviceCards, saveGatewayDeviceCard, readGatewayTuyaDeviceEvents, runGatewayTuyaLanDiagnostics, testGatewayTuyaLanReachability, discoverGatewayTuyaLanDevices, scanGatewayLocalNetwork, readGatewayDeviceInventory, readGatewaySmartProductCatalog, readGatewayShellyProductProfiles, readGatewayShellyDevices, discoverGatewayShellyDevices, registerGatewayShellyDevice, renameGatewayShellyDevice, readGatewayShellySettings, saveGatewayShellySettings, registerGatewayShellyBluDevice, discoverGatewayShellyBluDevices, controlGatewayShellySwitch, controlGatewayShellyLight, applyGatewayLocalNetworkMatches, saveGatewayLocalNetworkDevice, readGatewayDeyeCloudStations, importGatewayDeyeCloudHistory, readGatewayTeslaEvConfig, startGatewayTeslaOAuth, completeGatewayTeslaOAuth, saveGatewayTeslaRelay, saveGatewayTeslaEvConfig, readGatewayTeslaEvCharging, readGatewayTeslaLocalPresence } from "./gateway-auth.js";
+import { bootstrapGatewayOwner, readGatewayBootstrapStatus, loginGateway, loginGatewayWithPassword, redeemGatewayInvite, sessionInfo, createGatewayInvite, listGatewayInvites, revokeGatewayInvite, listGatewayUsers, updateGatewayUserRole, updateGatewayUserStatus, logoutGateway, readGatewayEnergy, readGatewaySiteProfile, saveGatewaySiteProfile, saveGatewaySitePhoto, saveGatewayEnergyEngineConfig, readGatewayEnergyEngineConfig, readGatewayUserAutomations, createGatewayUserAutomation, updateGatewayUserAutomation, deleteGatewayUserAutomation, dryRunGatewayUserAutomation, presenceInfo, checkGatewayUpdate, readGatewayUpdateSource, readGatewayUpdateStatus, applyGatewayUpdate, readGatewayTailscale, readGatewayConsole, readGatewayIntelligenceProvider, diagnoseGatewayIntelligenceFailure, startGatewayIntelligenceBootstrap, saveGatewayIntelligenceProvider, revokeGatewayIntelligenceProvider, readGatewayIntelligenceReviews, readGatewayIntelligenceAnalysisSettings, saveGatewayIntelligenceAnalysisSettings, decideGatewayIntelligenceProposal, createGatewayIntelligenceUpdateBatch, readGatewayIntelligenceUpdateBatch, readGatewayDiagnosticsUpload, saveGatewayDiagnosticsUploadToken, disableGatewayDiagnosticsUpload, sendGatewayDiagnosticsReport, setGatewayWatchdogEnabled, reportGatewayClientDiagnostics, readGatewayTerminalDiagnostics, openGatewayTerminalSocket, configureGatewayTailscale, startGatewayTailscale, readGatewayHardwareIntegrationConfig, readGatewayHardwareProvider, saveGatewayHardwareIntegrationConfig, syncGatewayTuyaDevices, syncGatewayTuyaSubdevices, previewGatewayTuyaProductImport, applyGatewayTuyaProductImport, saveGatewayTuyaProductMetadata, controlGatewayAntminer, testGatewayAntminerControl, readGatewayAntminerManagement, writeGatewayAntminerManagement, controlGatewayTuyaSwitch, controlGatewayTuyaLevel, controlGatewayTuyaSetting, saveGatewayTuyaProductDpsDescription, saveGatewayTuyaPidDpsMap, readGatewayDeviceCards, saveGatewayDeviceCard, readGatewayTuyaDeviceEvents, runGatewayTuyaLanDiagnostics, testGatewayTuyaLanReachability, discoverGatewayTuyaLanDevices, scanGatewayLocalNetwork, readGatewayDeviceInventory, readGatewaySmartProductCatalog, readGatewayShellyProductProfiles, readGatewayShellyDevices, discoverGatewayShellyDevices, registerGatewayShellyDevice, renameGatewayShellyDevice, readGatewayShellySettings, saveGatewayShellySettings, registerGatewayShellyBluDevice, discoverGatewayShellyBluDevices, controlGatewayShellySwitch, controlGatewayShellyLight, applyGatewayLocalNetworkMatches, saveGatewayLocalNetworkDevice, readGatewayDeyeCloudStations, importGatewayDeyeCloudHistory, readGatewayTeslaEvConfig, startGatewayTeslaOAuth, completeGatewayTeslaOAuth, saveGatewayTeslaRelay, saveGatewayTeslaEvConfig, readGatewayTeslaEvCharging, readGatewayTeslaLocalPresence } from "./gateway-auth.js";
 
 let automationEditingId = "";
 let energyEngineActiveTab="summary";
@@ -45,6 +45,7 @@ let lastLocalNetworkScanFilter = "all";
 let inventoryCardClickTimer = null;
 let favoriteCardClickTimer = null;
 let favoriteReorderPressTimer=null,favoriteReorder=null,favoriteDragSuppressClickUntil=0;
+let lastRenderedDeviceInventorySignature="";
 let houseView={tab:"overview",floorId:null,roomId:null,planEditing:false};
 let housePlanPointer=null;
 let lastTuyaReadAt=0;
@@ -111,7 +112,7 @@ function showOperationDialog(options={}){
   });
 }
 function updateOperationDialog(options={}){renderOperationDialog(options);}
-async function showOperationResult(title,message){return showOperationDialog({title,message,actions:[{label:"OK",value:"ok",primary:true}]});}
+async function showOperationResult(title,message,link=null){return showOperationDialog({title,message,link,actions:[{label:"OK",value:"ok",primary:true}]});}
 const terminalUpdateStates=new Set(["COMMITTED","FAILED","ROLLED_BACK","RECOVERY_BLOCKED","CURRENT"]);
 function updateStatusMessage(result){
   const status=String(result?.status||"UNKNOWN").toUpperCase();
@@ -447,7 +448,27 @@ function refreshHomeLiveCards(){
   if(production&&nextProduction){for(const selector of [".home-production-value",".home-production-load strong"]){const current=production.querySelector(selector),next=nextProduction.querySelector(selector);if(current&&next&&current.textContent!==next.textContent)current.textContent=next.textContent;}const currentChart=production.querySelector(".home-production-chart,.home-production-chart-empty"),nextChart=nextProduction.querySelector(".home-production-chart,.home-production-chart-empty");if(currentChart&&nextChart&&currentChart.matches("svg")&&nextChart.matches("svg")){const currentPaths=[...currentChart.querySelectorAll("path")],nextPaths=[...nextChart.querySelectorAll("path")];for(let index=0;index<Math.min(currentPaths.length,nextPaths.length);index++){const d=nextPaths[index].getAttribute("d")||"";if(currentPaths[index].getAttribute("d")!==d)currentPaths[index].setAttribute("d",d);}}else if(currentChart&&nextChart&&currentChart.matches(".home-production-chart-empty")&&nextChart.matches(".home-production-chart-empty")){if(currentChart.textContent!==nextChart.textContent)currentChart.textContent=nextChart.textContent;}else if(currentChart&&nextChart)currentChart.replaceWith(nextChart.cloneNode(true));}
   const metrics=host.querySelector(".metric-grid"),nextMetrics=template.content.querySelector(".metric-grid");
   if(metrics&&nextMetrics){const currentCards=[...metrics.children],nextCards=[...nextMetrics.children];for(let index=0;index<Math.min(currentCards.length,nextCards.length);index++){const current=currentCards[index],next=nextCards[index],currentValue=current.querySelector(".metric-value"),nextValue=next.querySelector(".metric-value"),currentNumber=currentValue?.firstChild,nextNumber=nextValue?.firstChild;if(currentNumber?.nodeType===Node.TEXT_NODE&&nextNumber?.nodeType===Node.TEXT_NODE&&currentNumber.nodeValue!==nextNumber.nodeValue)currentNumber.nodeValue=nextNumber.nodeValue;const currentUnit=currentValue?.querySelector("small"),nextUnit=nextValue?.querySelector("small");if(currentUnit&&nextUnit&&currentUnit.textContent!==nextUnit.textContent)currentUnit.textContent=nextUnit.textContent;const currentSubs=[...current.querySelectorAll(".metric-sub")],nextSubs=[...next.querySelectorAll(".metric-sub")];for(let sub=0;sub<Math.min(currentSubs.length,nextSubs.length);sub++){if(currentSubs[sub].textContent!==nextSubs[sub].textContent)currentSubs[sub].textContent=nextSubs[sub].textContent;if(currentSubs[sub].className!==nextSubs[sub].className)currentSubs[sub].className=nextSubs[sub].className;}}}
+  refreshHomeFavoriteCards();
   for(const device of state.tuyaDevices||[]){updateVisibleTuyaCard(device.device_id);updateOpenTuyaDeviceDialog(device.device_id);}
+}
+function refreshHomeFavoriteCards(){
+  if(state.page!=="inicio")return;
+  const host=$("#page-content"),current=host?.querySelector(".home-favorites");if(!current)return;
+  const template=document.createElement("template");template.innerHTML=renderOverview();
+  const next=template.content.querySelector(".home-favorites");
+  if(next&&current.innerHTML!==next.innerHTML)current.replaceWith(next.cloneNode(true));
+}
+function deviceInventoryMembershipSignature(){
+  const readings=new Map((state.tuyaReadings||[]).map(item=>[item.device_id,item]));
+  const tuya=normalizeTuyaInventory(state.tuyaDevices).map(device=>[device.device_id,device.local_verified===true||tuyaReadingConfirmed(readings.get(device.device_id))]);
+  const network=(state.gatewayDeviceInventory||[]).filter(item=>item?.source_provider==="network").map(item=>[item.device_key,item.confirmation_status]);
+  const shelly=(state.shellyDevices||[]).filter(device=>!String(device.device_id||"").startsWith("shelly-blu:")).map(device=>device.device_id);
+  return JSON.stringify({tuya,network,shelly});
+}
+function refreshDeviceInventoryViewIfNeeded(){
+  if(state.page!=="devices"||lastRenderedDeviceInventorySignature===deviceInventoryMembershipSignature())return;
+  if(document.querySelector("dialog[open]")){state.pendingLiveRender=true;return;}
+  render();
 }
 function renderAfterLiveRefresh() {
   const now=Date.now(),recentIds=new Set([...recentTuyaSwitchCommands].filter(([,expiresAt])=>expiresAt>now).map(([deviceId])=>deviceId));
@@ -455,6 +476,10 @@ function renderAfterLiveRefresh() {
   const activeDialog=document.querySelector('dialog[open][data-tuya-device-id]');
   if(state.page==="inicio"){state.pendingLiveRender=false;refreshHomeLiveCards();return;}
   if(state.page==="devices"){
+    if(lastRenderedDeviceInventorySignature!==deviceInventoryMembershipSignature()){
+      if(document.querySelector("dialog[open]")){state.pendingLiveRender=true;return;}
+      state.pendingLiveRender=false;render();return;
+    }
     state.pendingLiveRender=false;
     if(document.querySelector("dialog[open]")){state.pendingLiveRender=true;return;}
     for(const device of state.tuyaDevices||[]){updateVisibleTuyaCard(device.device_id);updateOpenTuyaDeviceDialog(device.device_id);}
@@ -529,21 +554,21 @@ async function refreshGatewayReadings({startup=false}={}) {
   const startupTimer=startup?window.setTimeout(()=>startupController.abort(),12000):0;
   $("#refresh-button").disabled = true;
   try {
-    const result = await readGatewayEnergy(24,null,{signal:startupController?.signal});
+    const owner=sessionInfo().user?.role==="owner"&&!startup;
+    const [result,hardware,inventory]=await Promise.all([
+      readGatewayEnergy(24,null,{signal:startupController?.signal}),
+      owner?readGatewayHardwareIntegrationConfig().catch(()=>null):Promise.resolve(null),
+      owner?readGatewayDeviceInventory().catch(()=>null):Promise.resolve(null),
+    ]);
     state.equipment = normalizeGatewayEquipment(result.equipment);
     state.energyEngine = result.engine || null;
     state.siteProfile = result.siteProfile || null;
     if (result.siteProfile) {
       state.propertyName = result.siteProfile.name || "Solar Energy";
     }
-    if (sessionInfo().user?.role === "owner" && !startup) {
-      try {
-        const hardware = await readGatewayHardwareIntegrationConfig(); state.tuyaDevices = normalizeTuyaInventory(hardware.tuya?.devices);
-        state.tuyaReadings = mergeTuyaReadings(tuyaReadingsFromConfig(state.tuyaDevices));
-        if(!state.tuyaDevices.length) lastTuyaReadAt=0;
-      } catch { /* Keep last successful values visible with their original timestamp. */ }
-      try { const inventory=await readGatewayDeviceInventory(); state.gatewayDeviceInventory=Array.isArray(inventory.devices)?inventory.devices:[]; }
-      catch { /* Keep the last successful central inventory. */ }
+    if (owner) {
+      if(hardware){state.tuyaDevices=normalizeTuyaInventory(hardware.tuya?.devices);state.tuyaReadings=mergeTuyaReadings(tuyaReadingsFromConfig(state.tuyaDevices));if(!state.tuyaDevices.length)lastTuyaReadAt=0;}
+      if(inventory)state.gatewayDeviceInventory=Array.isArray(inventory.devices)?inventory.devices:[];
     }
     state.mode = "LIVE";
     state.dataStatus = classifyGatewayReadings(state.equipment, Math.max(90 * 1000, (result.engine?.sampling_interval_seconds || 30) * 3 * 1000));
@@ -575,6 +600,8 @@ async function refreshShellyInventoryStatus({ quiet = false } = {}) {
     const result = await readGatewayShellyDevices();
     state.shellyDevices = shellyReadingMerge(result.devices);
     state.shellyReadings = state.shellyDevices;
+    refreshHomeFavoriteCards();
+    refreshDeviceInventoryViewIfNeeded();
     if(!state.shellyProfilesLoaded){try{const profiles=await readGatewayShellyProductProfiles();state.shellyProductProfiles=Array.isArray(profiles.profiles)?profiles.profiles:[];}catch{state.shellyProductProfiles=[];}finally{state.shellyProfilesLoaded=true;}}
     for(const device of state.shellyDevices){
       for(const [key,pending] of pendingShellyCommands){
@@ -700,6 +727,8 @@ async function refreshTuyaInventoryStatus(){
     state.tuyaInventorySignature=JSON.stringify(signatureRows);
     state.tuyaDevices=devices;
     state.tuyaReadings=readings;
+    refreshHomeFavoriteCards();
+    refreshDeviceInventoryViewIfNeeded();
     if(["devices","inicio"].includes(state.page)){
       changedSet.forEach(deviceId=>updateVisibleTuyaCard(deviceId));
       // Refresh only the open Tuya detail dialog on every poll. This lets its
@@ -1225,7 +1254,7 @@ function favoriteDeviceCards() {
     const label=details.label||device.name,place=[details.room||device.room,details.floor||device.floor].filter(Boolean).join(" · ")||device.logical_location||"Localização por definir";
     const primaryCode=kind==="tuya"?tuyaPrimarySwitchCode(device,codes):"",primaryChannel=kind==="tuya"?(channels||[]).find(channel=>channel.code===primaryCode):null,channelButtons=kind==="tuya"&&primaryChannel?stateSymbol(id,primaryChannel,canControl):"";
     const shellyTarget=kind==="shelly"?(device.components||[]).find(item=>["switch","relay","light","rgb","rgbw","cct","color"].includes(item.component)):null,shellyOn=shellyTarget?shellyComponentState(shellyTarget):undefined,shellyChannel=Number(shellyTarget?.id)||0,shellyLight=shellyTarget&&["light","rgb","rgbw","cct","color"].includes(shellyTarget.component),shellyToggle=shellyTarget?`<button type="button" class="favorite-state-symbol ${shellyOn===true?"on":shellyOn===false?"off":"unknown"}" ${shellyLight?`data-shelly-light-on="${esc(id)}" data-shelly-component="${esc(shellyTarget.component)}"`:`data-shelly-switch="${esc(id)}"`} data-shelly-channel="${shellyChannel}" data-shelly-target="${shellyOn===true?"off":"on"}" aria-pressed="${shellyOn===true}" aria-label="${shellyOn===true?"Desligar":"Ligar"} ${esc(label)}" ${!canControl||device.connection_state!=="connected"?"disabled":""}>${powerGlyph}</button>`:"";
-    return `<article class="favorite-device" data-favorite-device="${esc(id)}" data-device-kind="${kind}" aria-label="${esc(label)}" title="Toque para abrir; usa Opções para ver os controlos"><span class="favorite-device-icon" aria-hidden="true">${equipmentIconSvg(device,kind)}</span><div class="favorite-device-info"><strong class="favorite-device-name">${esc(label)}</strong><span>${esc(place)}</span></div><div class="favorite-device-actions">${kind==="tuya"?(channelButtons||`<span class="favorite-state-symbol unknown" aria-label="Estado indisponível">${powerGlyph}</span>`):kind==="shelly"?(shellyToggle||`<span class="favorite-state-symbol unknown" aria-label="Estado indisponível">${powerGlyph}</span>`):`<span class="favorite-state-symbol unknown" title="${esc(reading?.field||"Estado não disponível")}">${powerGlyph}</span>`}${kind==="tuya"?`<button type="button" class="favorite-expand" data-favorite-expand="${esc(id)}" aria-label="Opções de ${esc(label)}" title="Opções">⌄</button>`:kind==="shelly"?`<button type="button" class="favorite-expand" data-shelly-expand="${esc(id)}" aria-label="Opções de ${esc(label)}" title="Opções">⌄</button>`:""}</div></article>`;
+    return `<article class="favorite-device" data-favorite-device="${esc(id)}" data-device-kind="${kind}" aria-label="${esc(label)}" title="Toque para abrir; usa Opções para ver os controlos"><span class="favorite-device-icon" aria-hidden="true">${equipmentIconSvg(device,kind)}</span><div class="favorite-device-info"><strong class="favorite-device-name">${esc(label)}</strong><span>${esc(place)}</span></div><div class="favorite-device-actions">${kind==="tuya"?(channelButtons||`<span class="favorite-state-symbol unknown" aria-label="Estado indisponível">${powerGlyph}</span>`):kind==="shelly"?(shellyToggle||`<span class="favorite-state-symbol unknown" aria-label="Estado indisponível">${powerGlyph}</span>`):`<span class="favorite-state-symbol unknown" title="${esc(reading?.field||"Estado não disponível")}">${powerGlyph}</span>`}<button type="button" class="favorite-open" data-favorite-open="${esc(id)}" data-favorite-kind="${kind}" aria-label="Abrir ${esc(label)}" title="Abrir dispositivo">›</button>${kind==="tuya"?`<button type="button" class="favorite-expand" data-favorite-expand="${esc(id)}" aria-label="Opções de ${esc(label)}" title="Opções">⌄</button>`:kind==="shelly"?`<button type="button" class="favorite-expand" data-shelly-expand="${esc(id)}" aria-label="Opções de ${esc(label)}" title="Opções">⌄</button>`:""}</div></article>`;
   }).join("")}${!rows.length?`<p class="field-note">Ainda não há dispositivos favoritos. Usa ＋ para escolher um equipamento registado no Gateway.</p>`:""}</div>`;
 }
 function referenceDimmerGroupAction({deviceId,isOn,provider="tuya",enabled=true}){
@@ -2550,6 +2579,7 @@ function renderDeviceInventoryPage(){
   // confirmed inventory. LAN reachability is volatile and must affect only
   // its online/offline status, never make the device jump between tabs.
   const networkInventory=(Array.isArray(state.gatewayDeviceInventory)?state.gatewayDeviceInventory:[]).filter(item=>item&&item.source_provider==="network"),networkPending=networkInventory.filter(item=>item.confirmation_status!=="confirmed"),networkIdentified=networkInventory.filter(item=>item.confirmation_status==="confirmed");
+  lastRenderedDeviceInventorySignature=deviceInventoryMembershipSignature();
   const activeTab=["confirmed","pending","add","cards"].includes(state.devicesTab)?state.devicesTab:"confirmed";
   const tabs=`<nav class="device-inventory-tabs" aria-label="Separadores de dispositivos">${[["confirmed",`Confirmados (${confirmedDevices.length+networkIdentified.length})`],["pending",`Por confirmar (${pendingDevices.length+networkPending.length})`],["add","Adicionar / sincronizar"],["cards","Cartões"]].map(([id,label])=>`<button type="button" class="device-inventory-tab ${activeTab===id?"active":""}" data-device-tab="${id}" aria-selected="${activeTab===id}">${label}</button>`).join("")}</nav>`;
   const cards=list=>list.map(device=>{try{
@@ -3410,6 +3440,7 @@ let activeOwnerTab = "access";
 let activeOwnerDevice = "deye";
 let intelligenceStatusTimer = null;
 let activeIntelligenceTab = "ollama";
+const intelligenceProposalCache = new Map();
 function selectOwnerTab(name) {
   activeOwnerTab = name;
   document.querySelectorAll("[data-owner-tab]").forEach(button => {
@@ -3456,6 +3487,7 @@ document.querySelector("#gateway-intelligence-management")?.addEventListener("cl
   document.querySelectorAll("[data-intelligence-panel]").forEach(panel => {
     panel.hidden = panel.dataset.intelligencePanel !== activeIntelligenceTab;
   });
+  if (activeIntelligenceTab === "analyses") refreshGatewayIntelligenceAnalysisSettings();
   if (activeIntelligenceTab === "reviews") refreshGatewayIntelligenceReviews();
 });
 document.addEventListener("click", event => {
@@ -3930,15 +3962,157 @@ $("#gateway-intelligence-bootstrap-start")?.addEventListener("click", async even
 async function refreshGatewayIntelligenceReviews() {
   const output = $("#gateway-intelligence-reviews");
   if (!output || !sessionInfo().authenticated || sessionInfo().user?.role !== "owner") return;
-  output.textContent = "A consultar as revisões diárias guardadas no Gateway…";
+  output.textContent = "A consultar os relatórios…";
   try {
-    const result = await readGatewayIntelligenceReviews(10);
-    const rows = Array.isArray(result.reviews) ? result.reviews : [];
-    output.textContent = rows.length ? rows.map(item =>
-      `${item.created_at} · ${item.review_kind}\n${item.report_text}`
-    ).join("\n\n---\n\n") : "Ainda não existe uma revisão diária guardada.";
-  } catch (error) { output.textContent = `Não foi possível ler as revisões: ${error.message}`; }
+    const result = await readGatewayIntelligenceReviews(30);
+    const rows = Array.isArray(result.analyses) ? result.analyses : [];
+    output.replaceChildren();
+    intelligenceProposalCache.clear();
+    if (!rows.length) { output.textContent = "Ainda não há relatórios."; updateIntelligenceApplyButton(); return; }
+    for (const analysis of rows) {
+      const card = document.createElement("article"); card.className = "intelligence-review-card";
+      const heading = document.createElement("h5"); heading.textContent = analysis.title || analysis.topic_title || "Avaliação";
+      const time = document.createElement("time"); time.dateTime = analysis.scheduled_for_utc || analysis.created_at || "";
+      time.textContent = `${analysis.scheduled_for_utc || analysis.created_at || ""} UTC`;
+      const summary = document.createElement("p"); summary.textContent = analysis.summary || "Avaliação concluída.";
+      card.append(heading, time, summary);
+      if (analysis.github_url) {
+        const github = document.createElement("a"); github.href = analysis.github_url; github.target = "_blank";
+        github.rel = "noopener noreferrer"; github.textContent = "Registo de auditoria"; github.className = "intelligence-audit-link"; card.append(github);
+      } else if (analysis.github_sync_status && analysis.github_sync_status !== "recorded") {
+        const sync = document.createElement("p"); sync.className = "field-note";
+        sync.textContent = analysis.github_sync_status === "failed" ? "O registo GitHub não foi enviado; a análise continua guardada no Gateway." : "Registo GitHub não configurado; análise guardada no Gateway.";
+        card.append(sync);
+      }
+      const findings = Array.isArray(analysis.findings) ? analysis.findings : [];
+      if (["failed", "skipped"].includes(analysis.status)) {
+        const reason = document.createElement("p"); reason.className = `intelligence-analysis-error status-${analysis.status}`;
+        const reasons = { analysis_timeout: "o limite de duas horas foi atingido", analysis_busy: "o Intelligence estava ocupado", analysis_schedule_missed: "o serviço esteve indisponível durante o horário desta análise", analysis_response_invalid: "o relatório devolvido estava incompleto ou num formato inválido", analysis_failed: "ocorreu uma falha durante a análise" };
+        reason.textContent = analysis.error_code ? `Não foi possível concluir: ${reasons[analysis.error_code] || analysis.error_code.replaceAll("_", " ")}.` : "Não foi possível concluir esta avaliação.";
+        card.append(reason);
+      } else if (!findings.length) {
+        const empty = document.createElement("p"); empty.className = "field-note"; empty.textContent = "Sem propostas de alteração."; card.append(empty);
+      }
+      for (const proposal of findings) {
+        if (proposal.decision === "applied") continue;
+        intelligenceProposalCache.set(proposal.id, proposal);
+        const row = document.createElement("div"); row.className = `intelligence-proposal-row decision-${proposal.decision || "pending"}`;
+        const button = document.createElement("button"); button.type = "button"; button.className = "intelligence-proposal-title";
+        button.dataset.proposalId = proposal.id; button.textContent = proposal.title;
+        const stateLabel = document.createElement("span"); stateLabel.className = "intelligence-proposal-state";
+        stateLabel.textContent = proposal.decision === "selected" ? "Selecionada" : proposal.decision === "rejected" ? "Rejeitada" : "Pendente";
+        row.append(button, stateLabel); card.append(row);
+      }
+      output.append(card);
+    }
+    updateIntelligenceApplyButton();
+  } catch (error) { output.textContent = `Não foi possível ler os relatórios: ${error.message}`; }
 }
+async function refreshGatewayIntelligenceAnalysisSettings() {
+  const output = $("#gateway-intelligence-analysis-settings");
+  if (!output || !sessionInfo().authenticated || sessionInfo().user?.role !== "owner") return;
+  output.textContent = "A carregar…";
+  try {
+    const result = await readGatewayIntelligenceAnalysisSettings();
+    const entries = Array.isArray(result.analyses) ? result.analyses : [];
+    output.replaceChildren();
+    for (const item of entries) {
+      const label = document.createElement("label"); label.className = "intelligence-analysis-toggle";
+      const text = document.createElement("span"); text.textContent = item.title;
+      const time = document.createElement("small"); time.textContent = `${item.time_utc} UTC`;
+      const wrap = document.createElement("span"); wrap.className = "intelligence-analysis-label"; wrap.append(text, time);
+      const toggle = document.createElement("input"); toggle.type = "checkbox"; toggle.role = "switch";
+      toggle.checked = item.enabled === true; toggle.dataset.analysisId = item.id; toggle.setAttribute("aria-label", item.title);
+      label.append(wrap, toggle); output.append(label);
+    }
+  } catch (error) { output.textContent = `Não foi possível carregar as análises: ${error.message}`; }
+}
+$("#gateway-intelligence-analysis-settings")?.addEventListener("change", async event => {
+  const input = event.target.closest("input[data-analysis-id]"); if (!input) return;
+  const toggles = [...event.currentTarget.querySelectorAll("input[data-analysis-id]")];
+  const analyses = Object.fromEntries(toggles.map(item => [item.dataset.analysisId, item.checked]));
+  toggles.forEach(item => { item.disabled = true; });
+  try { await saveGatewayIntelligenceAnalysisSettings(analyses); }
+  catch (error) { input.checked = !input.checked; await showOperationResult("Análises", error.message); }
+  finally { toggles.forEach(item => { item.disabled = false; }); }
+});
+function updateIntelligenceApplyButton() {
+  const button = $("#gateway-intelligence-apply-selected"); if (!button) return;
+  const count = document.querySelectorAll(".intelligence-proposal-row.decision-selected").length;
+  const rejected = document.querySelectorAll(".intelligence-proposal-row.decision-rejected").length;
+  button.disabled = count + rejected === 0;
+  button.textContent = count ? `Efetuar atualizações (${count})` : rejected ? "Confirmar rejeições" : "Efetuar atualizações";
+}$("#gateway-intelligence-apply-selected")?.addEventListener("click", async event => {
+  const button = event.currentTarget;
+  const proposalIds = [...document.querySelectorAll(".intelligence-proposal-row.decision-selected [data-proposal-id]")]
+    .map(item => item.dataset.proposalId).filter(Boolean);
+  if (!proposalIds.length) return;
+  const originalText = button.textContent;
+  button.disabled = true;
+  button.textContent = "A preparar lote…";
+  try {
+    const batch = await createGatewayIntelligenceUpdateBatch(proposalIds);
+    const deadline = Date.now() + 8 * 60 * 60 * 1000;
+    let result = batch;
+    while (Date.now() < deadline && ["queued", "running"].includes(result.status)) {
+      button.textContent = result.github_url ? "A aguardar testes, assinatura e publicação…" : "A validar e a enviar…";
+      await new Promise(resolve => setTimeout(resolve, 5000));
+      result = await readGatewayIntelligenceUpdateBatch(batch.batch_id);
+    }
+    if (result.status === "completed") {
+      await showOperationResult("Atualização concluída", "O GitHub integrou a alteração e os testes, assinatura e publicação oficiais terminaram com sucesso.",
+        result.github_url ? { href: result.github_url, label: "Abrir atualização no GitHub" } : null);
+    } else {
+      const error = new Error(result.error_code || "A validação falhou; as propostas continuam selecionadas.");
+      error.githubUrl = result.github_url || "";
+      throw error;
+    }
+  } catch (error) {
+    await showOperationResult("Atualização não concluída", error.message,
+      error.githubUrl ? { href: error.githubUrl, label: "Ver estado no GitHub" } : null);
+  } finally {
+    button.textContent = originalText;
+    await refreshGatewayIntelligenceReviews();
+  }
+});
+$("#gateway-intelligence-reviews")?.addEventListener("click", event => {
+  const button = event.target.closest("[data-proposal-id]"); if (!button) return;
+  const proposal = button.closest(".intelligence-proposal-row");
+  const dialog = $("#gateway-intelligence-proposal-dialog");
+  const stored = intelligenceProposalCache.get(button.dataset.proposalId);
+  if (!dialog || !stored) return;
+  dialog.dataset.proposalId = stored.id;
+  $("#gateway-intelligence-proposal-title").textContent = stored.title;
+  $("#gateway-intelligence-proposal-observed").textContent = stored.observed;
+  $("#gateway-intelligence-proposal-suggestion").textContent = stored.suggestion;
+  const evidence = $("#gateway-intelligence-proposal-evidence"); evidence.replaceChildren();
+  for (const line of [...(stored.evidence || []), ...(stored.files || []).map(file => `Ficheiro provável: ${file}`)]) {
+    const item = document.createElement("li"); item.textContent = line; evidence.append(item);
+  }
+  $("#gateway-intelligence-proposal-files").textContent = "";
+  $("#gateway-intelligence-proposal-tests").textContent = stored.test_plan ? `Validação sugerida: ${stored.test_plan}` : "";
+  $("#gateway-intelligence-proposal-base").textContent = stored.base_commit ? `Base analisada: ${stored.base_commit}` : "Base do GitHub ainda não registada.";
+  dialog.dataset.currentDecision = proposal?.classList.contains("decision-selected") ? "selected"
+    : proposal?.classList.contains("decision-rejected") ? "rejected" : "pending";
+  const select = dialog.querySelector('[data-proposal-decision="selected"]');
+  const reject = dialog.querySelector('[data-proposal-decision="rejected"]');
+  if (select) select.textContent = dialog.dataset.currentDecision === "selected" ? "Manter selecionada" : "Selecionar para atualizar";
+  if (reject) reject.textContent = "Não atualizar";
+  dialog.showModal();
+});
+$("#gateway-intelligence-proposal-dialog")?.addEventListener("click", async event => {
+  const dialog = event.currentTarget;
+  if (event.target.closest("[data-proposal-close]") || event.target === dialog) { dialog.close(); return; }
+  const action = event.target.closest("[data-proposal-decision]"); if (!action) return;
+  const decision = action.dataset.proposalDecision;
+  const id = dialog.dataset.proposalId;
+  action.disabled = true;
+  try {
+    await decideGatewayIntelligenceProposal(id, decision);
+    dialog.close(); await refreshGatewayIntelligenceReviews();
+  } catch (error) { await showOperationResult("Proposta", error.message); }
+  finally { action.disabled = false; }
+});
 $("#gateway-intelligence-reviews-refresh")?.addEventListener("click", refreshGatewayIntelligenceReviews);
 $("#gateway-intelligence-status-refresh")?.addEventListener("click", refreshGatewayIntelligenceProvider);
 $("#gateway-intelligence-ask-provider")?.addEventListener("change", event => {

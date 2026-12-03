@@ -19,6 +19,7 @@ let lastLocalNetworkScanFilter = "all";
 let inventoryCardClickTimer = null;
 let favoriteCardClickTimer = null;
 let favoriteReorderPressTimer=null,favoriteReorder=null,favoriteDragSuppressClickUntil=0;
+let lastRenderedDeviceInventorySignature="";
 let houseView={tab:"overview",floorId:null,roomId:null,planEditing:false};
 let housePlanPointer=null;
 let lastTuyaReadAt=0;
@@ -303,7 +304,27 @@ function refreshHomeLiveCards(){
   if(production&&nextProduction){for(const selector of [".home-production-value",".home-production-load strong"]){const current=production.querySelector(selector),next=nextProduction.querySelector(selector);if(current&&next&&current.textContent!==next.textContent)current.textContent=next.textContent;}const currentChart=production.querySelector(".home-production-chart,.home-production-chart-empty"),nextChart=nextProduction.querySelector(".home-production-chart,.home-production-chart-empty");if(currentChart&&nextChart&&currentChart.matches("svg")&&nextChart.matches("svg")){const currentPaths=[...currentChart.querySelectorAll("path")],nextPaths=[...nextChart.querySelectorAll("path")];for(let index=0;index<Math.min(currentPaths.length,nextPaths.length);index++){const d=nextPaths[index].getAttribute("d")||"";if(currentPaths[index].getAttribute("d")!==d)currentPaths[index].setAttribute("d",d);}}else if(currentChart&&nextChart&&currentChart.matches(".home-production-chart-empty")&&nextChart.matches(".home-production-chart-empty")){if(currentChart.textContent!==nextChart.textContent)currentChart.textContent=nextChart.textContent;}else if(currentChart&&nextChart)currentChart.replaceWith(nextChart.cloneNode(true));}
   const metrics=host.querySelector(".metric-grid"),nextMetrics=template.content.querySelector(".metric-grid");
   if(metrics&&nextMetrics){const currentCards=[...metrics.children],nextCards=[...nextMetrics.children];for(let index=0;index<Math.min(currentCards.length,nextCards.length);index++){const current=currentCards[index],next=nextCards[index],currentValue=current.querySelector(".metric-value"),nextValue=next.querySelector(".metric-value"),currentNumber=currentValue?.firstChild,nextNumber=nextValue?.firstChild;if(currentNumber?.nodeType===Node.TEXT_NODE&&nextNumber?.nodeType===Node.TEXT_NODE&&currentNumber.nodeValue!==nextNumber.nodeValue)currentNumber.nodeValue=nextNumber.nodeValue;const currentUnit=currentValue?.querySelector("small"),nextUnit=nextValue?.querySelector("small");if(currentUnit&&nextUnit&&currentUnit.textContent!==nextUnit.textContent)currentUnit.textContent=nextUnit.textContent;const currentSubs=[...current.querySelectorAll(".metric-sub")],nextSubs=[...next.querySelectorAll(".metric-sub")];for(let sub=0;sub<Math.min(currentSubs.length,nextSubs.length);sub++){if(currentSubs[sub].textContent!==nextSubs[sub].textContent)currentSubs[sub].textContent=nextSubs[sub].textContent;if(currentSubs[sub].className!==nextSubs[sub].className)currentSubs[sub].className=nextSubs[sub].className;}}}
+  refreshHomeFavoriteCards();
   for(const device of state.tuyaDevices||[]){updateVisibleTuyaCard(device.device_id);updateOpenTuyaDeviceDialog(device.device_id);}
+}
+function refreshHomeFavoriteCards(){
+  if(state.page!=="inicio")return;
+  const host=$("#page-content"),current=host?.querySelector(".home-favorites");if(!current)return;
+  const template=document.createElement("template");template.innerHTML=renderOverview();
+  const next=template.content.querySelector(".home-favorites");
+  if(next&&current.innerHTML!==next.innerHTML)current.replaceWith(next.cloneNode(true));
+}
+function deviceInventoryMembershipSignature(){
+  const readings=new Map((state.tuyaReadings||[]).map(item=>[item.device_id,item]));
+  const tuya=normalizeTuyaInventory(state.tuyaDevices).map(device=>[device.device_id,device.local_verified===true||tuyaReadingConfirmed(readings.get(device.device_id))]);
+  const network=(state.gatewayDeviceInventory||[]).filter(item=>item?.source_provider==="network").map(item=>[item.device_key,item.confirmation_status]);
+  const shelly=(state.shellyDevices||[]).filter(device=>!String(device.device_id||"").startsWith("shelly-blu:")).map(device=>device.device_id);
+  return JSON.stringify({tuya,network,shelly});
+}
+function refreshDeviceInventoryViewIfNeeded(){
+  if(state.page!=="devices"||lastRenderedDeviceInventorySignature===deviceInventoryMembershipSignature())return;
+  if(document.querySelector("dialog[open]")){state.pendingLiveRender=true;return;}
+  render();
 }
 function renderAfterLiveRefresh() {
   const now=Date.now(),recentIds=new Set([...recentTuyaSwitchCommands].filter(([,expiresAt])=>expiresAt>now).map(([deviceId])=>deviceId));
@@ -311,6 +332,10 @@ function renderAfterLiveRefresh() {
   const activeDialog=document.querySelector('dialog[open][data-tuya-device-id]');
   if(state.page==="inicio"){state.pendingLiveRender=false;refreshHomeLiveCards();return;}
   if(state.page==="devices"){
+    if(lastRenderedDeviceInventorySignature!==deviceInventoryMembershipSignature()){
+      if(document.querySelector("dialog[open]")){state.pendingLiveRender=true;return;}
+      state.pendingLiveRender=false;render();return;
+    }
     state.pendingLiveRender=false;
     if(document.querySelector("dialog[open]")){state.pendingLiveRender=true;return;}
     for(const device of state.tuyaDevices||[]){updateVisibleTuyaCard(device.device_id);updateOpenTuyaDeviceDialog(device.device_id);}
@@ -383,21 +408,21 @@ async function refreshGatewayReadings() {
   state.refreshing = true;
   $("#refresh-button").disabled = true;
   try {
-    const result = await readGatewayEnergy();
+      const owner=sessionInfo().user?.role==="owner";
+      const [result,hardware,inventory]=await Promise.all([
+        readGatewayEnergy(),
+        owner?readGatewayHardwareIntegrationConfig().catch(()=>null):Promise.resolve(null),
+        owner?readGatewayDeviceInventory().catch(()=>null):Promise.resolve(null),
+      ]);
     state.equipment = normalizeGatewayEquipment(result.equipment);
     state.energyEngine = result.engine || null;
     state.siteProfile = result.siteProfile || null;
     if (result.siteProfile) {
       state.propertyName = result.siteProfile.name || "Solar Energy";
     }
-    if (sessionInfo().user?.role === "owner") {
-      try {
-        const hardware = await readGatewayHardwareIntegrationConfig(); state.tuyaDevices = normalizeTuyaInventory(hardware.tuya?.devices);
-        state.tuyaReadings = mergeTuyaReadings(tuyaReadingsFromConfig(state.tuyaDevices));
-        if(!state.tuyaDevices.length) lastTuyaReadAt=0;
-      } catch { /* Keep last successful values visible with their original timestamp. */ }
-      try { const inventory=await readGatewayDeviceInventory(); state.gatewayDeviceInventory=Array.isArray(inventory.devices)?inventory.devices:[]; }
-      catch { /* Keep the last successful central inventory. */ }
+    if (owner) {
+      if(hardware){state.tuyaDevices=normalizeTuyaInventory(hardware.tuya?.devices);state.tuyaReadings=mergeTuyaReadings(tuyaReadingsFromConfig(state.tuyaDevices));if(!state.tuyaDevices.length)lastTuyaReadAt=0;}
+      if(inventory)state.gatewayDeviceInventory=Array.isArray(inventory.devices)?inventory.devices:[];
     }
     state.mode = "LIVE";
     state.dataStatus = classifyGatewayReadings(state.equipment, Math.max(90 * 1000, (result.engine?.sampling_interval_seconds || 30) * 3 * 1000));
@@ -426,6 +451,8 @@ async function refreshShellyInventoryStatus({ quiet = false } = {}) {
     const result = await readGatewayShellyDevices();
     state.shellyDevices = shellyReadingMerge(result.devices);
     state.shellyReadings = state.shellyDevices;
+    refreshHomeFavoriteCards();
+    refreshDeviceInventoryViewIfNeeded();
     if(!state.shellyProfilesLoaded){try{const profiles=await readGatewayShellyProductProfiles();state.shellyProductProfiles=Array.isArray(profiles.profiles)?profiles.profiles:[];}catch{state.shellyProductProfiles=[];}finally{state.shellyProfilesLoaded=true;}}
     for(const device of state.shellyDevices){
       for(const [key,pending] of pendingShellyCommands){
@@ -538,6 +565,8 @@ async function refreshTuyaInventoryStatus(){
     state.tuyaInventorySignature=JSON.stringify(signatureRows);
     state.tuyaDevices=devices;
     state.tuyaReadings=readings;
+    refreshHomeFavoriteCards();
+    refreshDeviceInventoryViewIfNeeded();
     if(["devices","inicio"].includes(state.page)){
       changedSet.forEach(deviceId=>updateVisibleTuyaCard(deviceId));
       // Refresh only the open Tuya detail dialog on every poll. This lets its
@@ -1032,7 +1061,7 @@ function favoriteDeviceCards() {
     const label=details.label||device.name,place=[details.room||device.room,details.floor||device.floor].filter(Boolean).join(" · ")||device.logical_location||"Localização por definir";
     const primaryCode=kind==="tuya"?tuyaPrimarySwitchCode(device,codes):"",primaryChannel=channels.find(channel=>channel.code===primaryCode),channelButtons=kind==="tuya"&&primaryChannel?stateSymbol(id,primaryChannel,canControl):"";
     const shellyTarget=kind==="shelly"?(device.components||[]).find(item=>["switch","relay","light","rgb","rgbw","cct","color"].includes(item.component)):null,shellyOn=shellyTarget?shellyComponentState(shellyTarget):undefined,shellyChannel=Number(shellyTarget?.id)||0,shellyLight=shellyTarget&&["light","rgb","rgbw","cct","color"].includes(shellyTarget.component),shellyToggle=shellyTarget?`<button type="button" class="favorite-state-symbol ${shellyOn===true?"on":shellyOn===false?"off":"unknown"}" ${shellyLight?`data-shelly-light-on="${esc(id)}" data-shelly-component="${esc(shellyTarget.component)}"`:`data-shelly-switch="${esc(id)}"`} data-shelly-channel="${shellyChannel}" data-shelly-target="${shellyOn===true?"off":"on"}" aria-pressed="${shellyOn===true}" aria-label="${shellyOn===true?"Desligar":"Ligar"} ${esc(label)}" ${!canControl||device.connection_state!=="connected"?"disabled":""}>${powerGlyph}</button>`:"";
-    return `<article class="favorite-device" data-favorite-device="${esc(id)}" data-device-kind="${kind}" aria-label="${esc(label)}" title="Toque para abrir; usa Opções para ver os controlos"><span class="favorite-device-icon" aria-hidden="true">${equipmentIconSvg(device,kind)}</span><div class="favorite-device-info"><strong class="favorite-device-name">${esc(label)}</strong><span>${esc(place)}</span></div><div class="favorite-device-actions">${kind==="tuya"?(channelButtons||`<span class="favorite-state-symbol unknown" aria-label="Estado indisponível">${powerGlyph}</span>`):kind==="shelly"?(shellyToggle||`<span class="favorite-state-symbol unknown" aria-label="Estado indisponível">${powerGlyph}</span>`):`<span class="favorite-state-symbol unknown" title="${esc(reading?.field||"Estado não disponível")}">${powerGlyph}</span>`}${kind==="tuya"?`<button type="button" class="favorite-expand" data-favorite-expand="${esc(id)}" aria-label="Opções de ${esc(label)}" title="Opções">⌄</button>`:kind==="shelly"?`<button type="button" class="favorite-expand" data-shelly-expand="${esc(id)}" aria-label="Opções de ${esc(label)}" title="Opções">⌄</button>`:""}</div></article>`;
+    return `<article class="favorite-device" data-favorite-device="${esc(id)}" data-device-kind="${kind}" aria-label="${esc(label)}" title="Toque para abrir; usa Opções para ver os controlos"><span class="favorite-device-icon" aria-hidden="true">${equipmentIconSvg(device,kind)}</span><div class="favorite-device-info"><strong class="favorite-device-name">${esc(label)}</strong><span>${esc(place)}</span></div><div class="favorite-device-actions">${kind==="tuya"?(channelButtons||`<span class="favorite-state-symbol unknown" aria-label="Estado indisponível">${powerGlyph}</span>`):kind==="shelly"?(shellyToggle||`<span class="favorite-state-symbol unknown" aria-label="Estado indisponível">${powerGlyph}</span>`):`<span class="favorite-state-symbol unknown" title="${esc(reading?.field||"Estado não disponível")}">${powerGlyph}</span>`}<button type="button" class="favorite-open" data-favorite-open="${esc(id)}" data-favorite-kind="${kind}" aria-label="Abrir ${esc(label)}" title="Abrir dispositivo">›</button>${kind==="tuya"?`<button type="button" class="favorite-expand" data-favorite-expand="${esc(id)}" aria-label="Opções de ${esc(label)}" title="Opções">⌄</button>`:kind==="shelly"?`<button type="button" class="favorite-expand" data-shelly-expand="${esc(id)}" aria-label="Opções de ${esc(label)}" title="Opções">⌄</button>`:""}</div></article>`;
   }).join("")}${!rows.length?`<p class="field-note">Ainda não há dispositivos favoritos. Usa ＋ para escolher um equipamento registado no Gateway.</p>`:""}</div>`;
 }
 function referenceDimmerGroupAction({deviceId,isOn,provider="tuya",enabled=true}){
@@ -2034,6 +2063,7 @@ function renderDeviceInventoryPage(){
   // confirmed inventory. LAN reachability is volatile and must affect only
   // its online/offline status, never make the device jump between tabs.
   const networkInventory=(Array.isArray(state.gatewayDeviceInventory)?state.gatewayDeviceInventory:[]).filter(item=>item&&item.source_provider==="network"),networkPending=networkInventory.filter(item=>item.confirmation_status!=="confirmed"),networkIdentified=networkInventory.filter(item=>item.confirmation_status==="confirmed");
+  lastRenderedDeviceInventorySignature=deviceInventoryMembershipSignature();
   const activeTab=["confirmed","pending","add","cards"].includes(state.devicesTab)?state.devicesTab:"confirmed";
   const tabs=`<nav class="device-inventory-tabs" aria-label="Separadores de dispositivos">${[["confirmed",`Confirmados (${confirmedDevices.length+networkIdentified.length})`],["pending",`Por confirmar (${pendingDevices.length+networkPending.length})`],["add","Adicionar / sincronizar"],["cards","Cartões"]].map(([id,label])=>`<button type="button" class="device-inventory-tab ${activeTab===id?"active":""}" data-device-tab="${id}" aria-selected="${activeTab===id}">${label}</button>`).join("")}</nav>`;
   const cards=list=>list.map(device=>{try{
@@ -2218,6 +2248,7 @@ for(const eventName of ['pointerup','pointercancel','lostpointercapture'])$('#pa
 $('#page-content').addEventListener('dblclick',e=>{if(e.target.closest('button,a,input,select,textarea'))return;const card=e.target.closest('.favorite-device[data-favorite-device]');if(!card||!e.target.closest('.favorite-device-info'))return;clearTimeout(favoriteCardClickTimer);favoriteCardClickTimer=null;if(card.dataset.deviceKind==="tuya"){const device=state.tuyaDevices.find(item=>item.device_id===card.dataset.favoriteDevice);if(device){openTuyaDeviceEditor(device);return;}}openFavoriteDeviceDetails(card.dataset.favoriteDevice,card.dataset.deviceKind);});
 $('#page-content').addEventListener('click',async e=>{
   if(Date.now()<favoriteDragSuppressClickUntil){e.preventDefault();e.stopImmediatePropagation();return;}
+  const favoriteOpen=e.target.closest("[data-favorite-open]");if(favoriteOpen){openFavoriteDeviceDetails(favoriteOpen.dataset.favoriteOpen,favoriteOpen.dataset.favoriteKind);return;}
   const expand=e.target.closest("[data-favorite-expand],[data-inventory-expand]");if(expand){const id=expand.dataset.favoriteExpand||expand.dataset.inventoryExpand,device=state.tuyaDevices.find(item=>item.device_id===id);if(device)openTuyaQuickControls(device);return;}
   const favoriteCard=e.target.closest('.favorite-device[data-favorite-device]');
   if(favoriteCard&&!e.target.closest('button,a,input,select,textarea')){clearTimeout(favoriteCardClickTimer);favoriteCardClickTimer=setTimeout(()=>{favoriteCardClickTimer=null;openFavoriteDeviceDetails(favoriteCard.dataset.favoriteDevice,favoriteCard.dataset.deviceKind);},340);return;}

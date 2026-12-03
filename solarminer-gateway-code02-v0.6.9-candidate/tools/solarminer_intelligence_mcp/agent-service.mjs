@@ -1,13 +1,16 @@
 import http from 'node:http';
-import { lstat, mkdir, open, readFile, stat } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { execFile as execFileCallback } from 'node:child_process';
+import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { installOpenClaudeErrorHook, setIntelligenceDiagnosticContext, writeIntelligenceDiagnostic,
   sanitizeSdkError } from './sdk-diagnostics.mjs';
 
 const sdkPath = process.env.SOLARMINER_OPENCLAUDE_SDK || '/opt/solarminer/intelligence/app/node_modules/@twigpine/openclaude/dist/sdk.mjs';
 const { query } = await import(pathToFileURL(sdkPath).href);
+const execFile = promisify(execFileCallback);
 installOpenClaudeErrorHook();
 
 const host = '127.0.0.1';
@@ -446,12 +449,12 @@ function send(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-async function readBody(request) {
+async function readBody(request, maxBytes = 12000) {
   const chunks = [];
   let bytes = 0;
   for await (const chunk of request) {
     bytes += chunk.length;
-    if (bytes > 12000) throw new Error('request_too_large');
+    if (bytes > maxBytes) throw new Error('request_too_large');
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
@@ -511,7 +514,7 @@ async function localModelStatus() {
   }
 }
 
-async function runAnalysis(prompt, { development = false, provider = 'ollama', diagnosticId = null } = {}) {
+async function runAnalysis(prompt, { development = false, provider = 'ollama', diagnosticId = null, timeoutOverrideMs = null } = {}) {
   const analysisStartedAt = Date.now();
   setIntelligenceDiagnosticContext({ diagnosticId, stage: 'provider_precheck', startedAt: analysisStartedAt });
   updateRequestDiagnostic(diagnosticId, { stage: 'provider_precheck' });
@@ -540,7 +543,9 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
   const abortController = new AbortController();
   // The 9B local model can take several minutes on CPU. The PWA, Gateway and
   // Nginx use slightly longer deadlines so the model's own timeout is decisive.
-  const timeoutMs = development ? 20 * 60 * 1000 : 300000;
+  const timeoutMs = Number.isInteger(timeoutOverrideMs) && timeoutOverrideMs > 0
+    ? Math.min(timeoutOverrideMs, 2 * 60 * 60 * 1000)
+    : development ? 20 * 60 * 1000 : 300000;
   let timeoutTriggered = false;
   const timeout = setTimeout(() => {
     timeoutTriggered = true;
@@ -685,36 +690,316 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
   }
 }
 
-async function runScheduledReview() {
-  const report = await runAnalysis(
-    'Faz a revisão diária dos dados recentes do SolarMiner. Usa as ferramentas disponíveis para inspecionar inventário e todos os equipamentos, falhas e atualizações, respostas observadas dos devices, atribuições DPS e previsões/histórico do Energy Engine. Compara valores previstos e medidos apenas quando existirem períodos comparáveis e dados válidos. Apresenta: evidência e timestamps; dados atuais, históricos e indisponíveis; anomalias e confiança; uma proposta concreta por oportunidade, com ficheiros/motor provável e testes de regressão ou backtest necessários. Não alteres nem afirmes que alteraste código, parâmetros, serviços ou equipamentos. Se os dados não justificarem uma alteração, regista explicitamente que não há proposta sustentada.'
-  );
-  const response = await fetch(`${base}/reviews`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${process.env.SOLARMINER_INTELLIGENCE_TOKEN}`,
-      'Content-Type': 'application/json', Accept: 'application/json',
-    },
-    body: JSON.stringify({ review_kind: 'daily_engine_review', report_text: report.answer }),
-    signal: AbortSignal.timeout(15000),
+const analysisTopics = [
+  { id: 'readings', title: 'Qualidade e continuidade das leituras', hour: 0 },
+  { id: 'solar_forecast', title: 'Precisão da previsão solar', hour: 4 },
+  { id: 'gateway_communication', title: 'Comunicação e desempenho do Gateway', hour: 8 },
+  { id: 'automations', title: 'Fiabilidade dos automatismos', hour: 12 },
+  { id: 'software_quality', title: 'Qualidade do software e regressões', hour: 16 },
+  { id: 'surplus_management', title: 'Gestão de excedentes e autoconsumo', hour: 20 },
+];
+const sourceRepository = 'solargualdimpais-bot/TheSolarMiner';
+const processedAnalysisSlots = new Set();
+
+async function readSourceBaseCommit() {
+  const response = await fetch(`https://api.github.com/repos/${sourceRepository}/commits/main`, {
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'SolarMiner-Intelligence' },
+    signal: AbortSignal.timeout(10000),
   });
-  if (!response.ok) throw new Error(`review_store_failed_${response.status}`);
-  return { status: 'recorded' };
+  if (!response.ok) throw new Error(`source_commit_read_failed_${response.status}`);
+  const payload = await response.json();
+  if (typeof payload?.sha !== 'string' || !/^[0-9a-f]{40}$/i.test(payload.sha)) {
+    throw new Error('source_commit_response_invalid');
+  }
+  return payload.sha.toLowerCase();
 }
 
-function scheduleDailyReview() {
-  const rawHour = Number(process.env.SOLARMINER_INTELLIGENCE_REVIEW_HOUR || 21);
-  const hour = Number.isInteger(rawHour) && rawHour >= 0 && rawHour <= 23 ? rawHour : 21;
-  const now = new Date();
-  const next = new Date(now);
-  next.setHours(hour, 0, 0, 0);
-  if (next <= now) next.setDate(next.getDate() + 1);
+async function loadAnalysisSchedule() {
+  const response = await fetch(`${base}/analysis-schedule`, {
+    headers: { Authorization: `Bearer ${process.env.SOLARMINER_INTELLIGENCE_TOKEN}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw new Error(`analysis_schedule_read_failed_${response.status}`);
+  return response.json();
+}
+
+function parseScheduledReport(answer, topic) {
+  const text = answer.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  let report;
+  try { report = JSON.parse(text); } catch { report = null; }
+  if (!report || typeof report !== 'object' || Array.isArray(report)) {
+    return { title: topic.title, summary: 'O agente não devolveu o relatório no formato estruturado esperado.',
+      findings: [], reportText: answer, errorCode: 'analysis_response_invalid' };
+  }
+  if (!Array.isArray(report.findings)) {
+    return { title: topic.title, summary: 'O relatório não contém uma lista de propostas válida.', findings: [],
+      reportText: answer, errorCode: 'analysis_response_invalid' };
+  }
+  let malformedFinding = false;
+  const findings = report.findings.slice(0, 12).flatMap(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) { malformedFinding = true; return []; }
+    const title = typeof item.title === 'string' ? item.title.trim().slice(0, 180) : '';
+    const observed = typeof item.observed === 'string' ? item.observed.trim().slice(0, 4000) : '';
+    const suggestion = typeof item.suggestion === 'string' ? item.suggestion.trim().slice(0, 4000) : '';
+    if (!title || !observed || !suggestion) { malformedFinding = true; return []; }
+    return [{ title, observed, suggestion,
+      evidence: Array.isArray(item.evidence) ? item.evidence.filter(value => typeof value === 'string').slice(0, 12) : [],
+      files: Array.isArray(item.files) ? item.files.filter(value => typeof value === 'string').slice(0, 24) : [],
+      test_plan: typeof item.test_plan === 'string' ? item.test_plan.slice(0, 2000) : '' }];
+  });
+  if (malformedFinding) {
+    return { title: topic.title, summary: 'Uma ou mais propostas vieram incompletas e não foram guardadas.',
+      findings: [], reportText: answer, errorCode: 'analysis_response_invalid' };
+  }
+  return {
+    title: typeof report.title === 'string' ? report.title.trim().slice(0, 180) || topic.title : topic.title,
+    summary: typeof report.summary === 'string' ? report.summary.trim().slice(0, 4000) : '',
+    findings,
+    reportText: JSON.stringify({ title: report.title || topic.title, summary: report.summary || '', findings }),
+  };
+}
+
+async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {}) {
+  let payload;
+  let baseCommit = '';
+  if (!skipReason) {
+    try { baseCommit = await readSourceBaseCommit(); }
+    catch (error) { console.error(`analysis_source_commit_unavailable:${String(error?.message || 'unknown').slice(0, 80)}`); }
+  }
+  try {
+    if (skipReason) throw Object.assign(new Error(skipReason), { skipReason });
+    const report = await runAnalysis(
+      `Executa a avaliação agendada do tema “${topic.title}” usando os relatórios, erros, dados e ferramentas disponíveis do SolarMiner. Considera apenas evidência observável; identifica fontes e datas, distingue dados atuais, históricos, em cache e indisponíveis. Não examines temas fora deste âmbito e não alteres código, configurações, serviços ou equipamentos. Devolve exclusivamente JSON válido com a forma: {"title":"...","summary":"...","findings":[{"title":"...","observed":"...","suggestion":"...","evidence":["..."],"files":["..."],"test_plan":"..."}]}. Cada finding tem de ser uma proposta concreta, sustentada por evidência, e pode haver zero propostas. Nunca inventes ficheiros, métricas ou resultados de testes.`,
+      { timeoutOverrideMs: 2 * 60 * 60 * 1000 },
+    );
+    const parsed = parseScheduledReport(report.answer, topic);
+    payload = { title: parsed.title, summary: parsed.summary || 'Avaliação concluída.',
+      report_text: parsed.reportText, findings: parsed.findings,
+      status: parsed.errorCode ? 'failed' : parsed.findings.length ? 'completed' : 'no_findings',
+      error_code: parsed.errorCode || '' };
+  } catch (error) {
+    const reason = error?.skipReason || (error?.errorCode === 'SDK_TIMEOUT' || /timeout|timed.?out/i.test(String(error?.message || ''))
+      ? 'analysis_timeout' : error?.message === 'analysis_busy' ? 'analysis_busy' : 'analysis_failed');
+    payload = { title: topic.title, summary: `A avaliação não foi concluída. Motivo: ${reason}.`,
+      report_text: `A avaliação agendada não foi concluída. Motivo registado: ${reason}.`, findings: [],
+      status: ['analysis_busy', 'analysis_schedule_missed'].includes(reason) ? 'skipped' : 'failed', error_code: reason };
+  }
+  const response = await fetch(`${base}/analyses`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.SOLARMINER_INTELLIGENCE_TOKEN}`,
+      'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ topic_id: topic.id, scheduled_for_utc: scheduledFor.toISOString(),
+      ...payload, base_commit: baseCommit }),
+    signal: AbortSignal.timeout(35000),
+  });
+  if (!response.ok) throw new Error(`analysis_store_failed_${response.status}`);
+  return response.json();
+}
+
+async function runDueAnalysisSlot(now = new Date()) {
+  const schedule = await loadAnalysisSchedule();
+  const recorded = new Set((Array.isArray(schedule.recorded_slots) ? schedule.recorded_slots : [])
+    .map(item => `${item.topic_id}:${new Date(item.scheduled_for_utc).toISOString()}`));
+  const enabled = new Map((Array.isArray(schedule.analyses) ? schedule.analyses : []).map(item => [item.id, item.enabled === true]));
+  for (const topic of analysisTopics) {
+    const scheduledFor = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), topic.hour, 5));
+    if (scheduledFor > now) continue;
+    const slotKey = `${topic.id}:${scheduledFor.toISOString()}`;
+    if (processedAnalysisSlots.has(slotKey) || recorded.has(slotKey)) continue;
+    processedAnalysisSlots.add(slotKey);
+    if (processedAnalysisSlots.size > 48) processedAnalysisSlots.delete(processedAnalysisSlots.values().next().value);
+    if (!enabled.get(topic.id)) continue;
+    if (now - scheduledFor >= 2 * 60 * 60 * 1000) {
+      try { await runScheduledAnalysis(topic, scheduledFor, { skipReason: 'analysis_schedule_missed' }); }
+      catch (error) { console.error(`scheduled_analysis_skip_record_failed:${String(error?.message || 'unknown').slice(0, 80)}`); }
+      continue;
+    }
+    if (active) {
+      console.error(`scheduled_analysis_skipped_busy:${topic.id}`);
+      try { await runScheduledAnalysis(topic, scheduledFor); }
+      catch (error) { console.error(`scheduled_analysis_skip_record_failed:${String(error?.message || 'unknown').slice(0, 80)}`); }
+      continue;
+    }
+    try { await runScheduledAnalysis(topic, scheduledFor); }
+    catch (error) { console.error(`scheduled_analysis_failed:${topic.id}:${String(error?.message || 'unknown').slice(0, 80)}`); }
+    return;
+  }
+}
+
+function scheduleAnalysisChecks() {
   const timer = setTimeout(async () => {
-    try { await runScheduledReview(); }
-    catch (error) { console.error(`scheduled_review_failed:${String(error?.message || 'unknown').slice(0, 80)}`); }
-    finally { scheduleDailyReview(); }
-  }, next.getTime() - now.getTime());
+    try { await runDueAnalysisSlot(); }
+    catch (error) { console.error(`analysis_schedule_check_failed:${String(error?.message || 'unknown').slice(0, 80)}`); }
+    finally { scheduleAnalysisChecks(); }
+  }, 15000);
   timer.unref();
+}
+
+async function gitWorkspace(args) {
+  return execFile(process.env.SOLARMINER_GIT || '/usr/bin/git', args, {
+    cwd: developmentWorkspace, timeout: 20000, maxBuffer: 8 * 1024 * 1024,
+    env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: process.env.HOME || '/var/lib/solarminer-intelligence/home',
+      GIT_TERMINAL_PROMPT: '0' },
+  });
+}
+
+function parseWorkspaceChanges(statusOutput) {
+  const changes = [];
+  for (const raw of statusOutput.split('\0').filter(Boolean)) {
+    const status = raw.slice(0, 2).trim();
+    const rawFilename = raw.slice(3);
+    const prefix = 'solarminer-gateway-code02-v0.6.9-candidate/';
+    const filename = rawFilename.startsWith(prefix) ? rawFilename.slice(prefix.length) : rawFilename;
+    if (!filename || !['M', 'A', 'D', '??'].includes(status)) throw new Error('workspace_change_type_not_allowed');
+    if (!/^(?:src|web\/pwa|tools\/solarminer_intelligence_mcp|tests|packaging|docs)\//.test(filename) &&
+        !/^the-solar-miner-pwa-v0\.5\.7-candidate\//.test(filename) ||
+        filename.split(/[\\/]/).some(part => !part || part === '..' || part === '.git' || part === '.github')) {
+      throw new Error('workspace_change_path_not_allowed');
+    }
+    changes.push({ path: `solarminer-gateway-code02-v0.6.9-candidate/${filename}`,
+      workspace_path: filename, status: status === '??' || status === 'A' ? 'added' : status === 'D' ? 'removed' : 'modified' });
+  }
+  if (!changes.length || changes.length > 64 || new Set(changes.map(item => item.path)).size !== changes.length) {
+    throw new Error('workspace_change_count_invalid');
+  }
+  return changes;
+}
+
+async function bumpReleaseVersions() {
+  const read = async relativePath => {
+    const resolved = workspaceRelativePath(relativePath);
+    if (!resolved) throw new Error('release_metadata_path_invalid');
+    return readFile(resolved.target, 'utf8');
+  };
+  const write = async (relativePath, content) => {
+    const resolved = workspaceRelativePath(relativePath);
+    if (!resolved) throw new Error('release_metadata_path_invalid');
+    await writeFile(resolved.target, content, 'utf8');
+  };
+  const increment = value => {
+    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(value);
+    if (!match) throw new Error('release_version_invalid');
+    return `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
+  };
+  const gatewayControl = 'solarminer-gateway-code02-v0.6.9-candidate/packaging/control';
+  const gatewayText = await read(gatewayControl);
+  const gatewayMatch = /^Version: (\d+\.\d+\.\d+)$/m.exec(gatewayText);
+  if (!gatewayMatch) throw new Error('gateway_release_version_missing');
+  const gatewayOld = gatewayMatch[1], gatewayNew = increment(gatewayOld);
+  const gatewayFiles = [gatewayControl,
+    'solarminer-gateway-code02-v0.6.9-candidate/src/solarminer_gateway/app.py',
+    'solarminer-gateway-code02-v0.6.9-candidate/packaging/solarminer-error-report.service',
+    'solarminer-gateway-code02-v0.6.9-candidate/packaging/repair-existing-from-usb.sh',
+    'solarminer-gateway-code02-v0.6.9-candidate/packaging/solarminer-gateway.service',
+    'solarminer-gateway-code02-v0.6.9-candidate/packaging/solarminer-update-failure-report.service',
+    'solarminer-gateway-code02-v0.6.9-candidate/packaging/USB_INSTALL_README.txt',
+    'solarminer-gateway-code02-v0.6.9-candidate/packaging/USB_REPAIR_README.txt',
+    'solarminer-gateway-code02-v0.6.9-candidate/tests/test_packaging_postinst.py'];
+  for (const file of gatewayFiles) {
+    const content = await read(file);
+    if (!content.includes(gatewayOld)) throw new Error('gateway_release_version_mismatch');
+    await write(file, content.replaceAll(gatewayOld, gatewayNew));
+  }
+  const embeddedPackage = 'solarminer-gateway-code02-v0.6.9-candidate/web/pwa/package.json';
+  const standalonePackage = 'the-solar-miner-pwa-v0.5.7-candidate/package.json';
+  const readPackageVersion = async file => {
+    const parsed = JSON.parse(await read(file));
+    if (typeof parsed.version !== 'string') throw new Error('pwa_release_version_missing');
+    return parsed.version;
+  };
+  const embeddedOld = await readPackageVersion(embeddedPackage), embeddedNew = increment(embeddedOld);
+  const standaloneOld = await readPackageVersion(standalonePackage), standaloneNew = increment(standaloneOld);
+  const embeddedFiles = [embeddedPackage,
+    'solarminer-gateway-code02-v0.6.9-candidate/web/pwa/index.html',
+    'solarminer-gateway-code02-v0.6.9-candidate/web/pwa/manifest.webmanifest',
+    'solarminer-gateway-code02-v0.6.9-candidate/web/pwa/service-worker.js',
+    'solarminer-gateway-code02-v0.6.9-candidate/web/pwa/tests/first-owner-onboarding.test.js',
+    'solarminer-gateway-code02-v0.6.9-candidate/web/pwa/tests/owner-usb-access.test.js',
+    'solarminer-gateway-code02-v0.6.9-candidate/web/pwa/tests/gateway-auth-cache.test.js',
+    'solarminer-gateway-code02-v0.6.9-candidate/web/pwa/tests/home-startup-cache.test.js',
+    'the-solar-miner-pwa-v0.5.7-candidate/tests/user-automations.test.js'];
+  const standaloneFiles = [standalonePackage,
+    'the-solar-miner-pwa-v0.5.7-candidate/index.html',
+    'the-solar-miner-pwa-v0.5.7-candidate/service-worker.js',
+    'the-solar-miner-pwa-v0.5.7-candidate/tests/first-owner-onboarding.test.js',
+    'the-solar-miner-pwa-v0.5.7-candidate/tests/owner-usb-access.test.js',
+    'the-solar-miner-pwa-v0.5.7-candidate/tests/gateway-auth-cache.test.js'];
+  for (const [files, oldVersion, newVersion] of [[embeddedFiles, embeddedOld, embeddedNew],
+    [standaloneFiles, standaloneOld, standaloneNew]]) {
+    for (const file of files) {
+      const content = await read(file);
+      const escapedOld = oldVersion.replaceAll('.', '\\.');
+      const escapedNew = newVersion.replaceAll('.', '\\.');
+      if (!content.includes(oldVersion) && !content.includes(escapedOld)) throw new Error('pwa_release_version_mismatch');
+      await write(file, content.replaceAll(oldVersion, newVersion).replaceAll(escapedOld, escapedNew));
+    }
+  }
+  await write(`solarminer-gateway-code02-v0.6.9-candidate/docs/CHANGELOG_V${gatewayNew.replaceAll('.', '')}.md`,
+    `# Gateway ${gatewayNew} / Owner PWA ${embeddedNew}\n\n- Apply the selected, locally validated Intelligence changes.\n- Publish only after GitHub CI, release signing and PWA deployment succeed.\n`);
+  await write(`solarminer-gateway-code02-v0.6.9-candidate/web/pwa/CHANGELOG_V${embeddedNew.replaceAll('.', '')}.md`,
+    `# Owner PWA ${embeddedNew}\n\n- Refresh the PWA cache for the paired Gateway release.\n`);
+  await write(`the-solar-miner-pwa-v0.5.7-candidate/CHANGELOG_V${standaloneNew.replaceAll('.', '')}.md`,
+    `# Owner PWA ${standaloneNew}\n\n- Refresh the standalone PWA cache for the paired Gateway release.\n`);
+}
+
+async function validateWorkspaceSuite(suite) {
+  const response = await fetch(`${base}/workspace-tests`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.SOLARMINER_INTELLIGENCE_TOKEN}`,
+      'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ suite }), signal: AbortSignal.timeout(650000),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || result.status !== 'passed') throw new Error(`isolated_${suite}_tests_failed`);
+  return result;
+}
+
+async function prepareSelectedProposals(body) {
+  if (!body || !/^[0-9a-f-]{36}$/i.test(body.batch_id || '') || !/^[0-9a-f]{40}$/.test(body.base_commit || '') ||
+      !Array.isArray(body.proposals) || body.proposals.length < 1 || body.proposals.length > 72) {
+    throw new Error('apply_proposals_request_invalid');
+  }
+  for (const item of body.proposals) {
+    if (!item || !/^[0-9a-f-]{36}$/i.test(item.id || '') ||
+        ['title', 'observed', 'suggestion'].some(key => typeof item[key] !== 'string' || !item[key].trim() || item[key].length > 4000) ||
+        !Array.isArray(item.files) || item.files.length > 24) throw new Error('apply_proposal_invalid');
+  }
+  const remoteCommit = await readSourceBaseCommit();
+  const { stdout: localCommit } = await gitWorkspace(['rev-parse', 'HEAD']);
+  if (localCommit.trim().toLowerCase() !== body.base_commit || remoteCommit !== body.base_commit) {
+    throw new Error('github_source_base_changed');
+  }
+  const { stdout: before } = await gitWorkspace(['-c', 'status.relativePaths=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  if (before) throw new Error('development_workspace_not_clean');
+  const prompt = `Aplica apenas as propostas selecionadas abaixo ao checkout atual, cuja revisão foi verificada. Confirma cada achado contra o código; ignora propostas sem evidência suficiente e assinala isso na resposta. Faz alterações mínimas e coerentes, acrescenta testes de regressão novos quando necessário e não edites workflows, metadados de release, assinaturas, credenciais, bases de dados nem serviços em produção. Não publiques nem faças commit. Usa os utilitários de ficheiros do checkout. No final resume o que alteraste e os testes que executaste, sem inventar resultados.\n\nLote aprovado pelo Owner:\n${JSON.stringify(body.proposals)}`;
+  if (prompt.length > 64000) throw new Error('selected_proposals_too_large');
+  await runAnalysis(prompt, { development: true, provider: 'ollama', timeoutOverrideMs: 2 * 60 * 60 * 1000 });
+  const { stdout: authored } = await gitWorkspace(['-c', 'status.relativePaths=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  if (parseWorkspaceChanges(authored).length > 40) throw new Error('workspace_change_count_invalid');
+  await bumpReleaseVersions();
+  const { stdout: after } = await gitWorkspace(['-c', 'status.relativePaths=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  const changes = parseWorkspaceChanges(after);
+  try {
+    let total = 0;
+    for (const item of changes) {
+      const workspacePath = item.workspace_path;
+      delete item.workspace_path;
+      if (item.status === 'removed') { item.content = null; continue; }
+      const file = workspaceRelativePath(workspacePath);
+      if (!file) throw new Error('workspace_change_path_not_allowed');
+      const content = await readFile(file.target, 'utf8');
+      total += Buffer.byteLength(content, 'utf8');
+      if (content.includes('\0') || total > 4_000_000) throw new Error('workspace_change_content_invalid');
+      item.content = content;
+    }
+    const testSuites = ['gateway-python', 'intelligence', 'pwa'];
+    for (const suite of testSuites) await validateWorkspaceSuite(suite);
+    return { status: 'validated', batch_id: body.batch_id, base_commit: body.base_commit, changes,
+      proposals: body.proposals.map(({ id, title }) => ({ id, title })), test_suites: testSuites };
+  } finally {
+    await gitWorkspace(['reset', '--hard', body.base_commit]).catch(() => {});
+    await gitWorkspace(['clean', '-fd']).catch(() => {});
+  }
 }
 
 const server = http.createServer(async (request, response) => {
@@ -728,19 +1013,43 @@ const server = http.createServer(async (request, response) => {
       busy: active,
     });
   }
-  if (request.method === 'POST' && request.url === '/v1/review') {
-    const expected = process.env.SOLARMINER_INTELLIGENCE_LOCAL_TOKEN || '';
-    const supplied = request.headers.authorization?.startsWith('Bearer ') ? request.headers.authorization.slice(7) : '';
-    if (!expected || supplied !== expected) return send(response, 401, { error: 'unauthorized' });
-    try { return send(response, 201, await runScheduledReview()); }
-    catch { return send(response, 503, { error: 'scheduled_review_failed' }); }
-  }
   const diagnosticMatch = request.method === 'GET' && request.url.match(/^\/v1\/diagnostics\/([0-9a-f-]{36})$/i);
   if (diagnosticMatch) {
     const expected = process.env.SOLARMINER_INTELLIGENCE_LOCAL_TOKEN || '';
     const supplied = request.headers.authorization?.startsWith('Bearer ') ? request.headers.authorization.slice(7) : '';
     if (!expected || supplied !== expected) return send(response, 401, { error: 'unauthorized' });
     return send(response, 200, requestDiagnosticSnapshot(diagnosticMatch[1]));
+  }
+  if (request.method === 'POST' && request.url === '/v1/apply-proposals') {
+    const expected = process.env.SOLARMINER_INTELLIGENCE_LOCAL_TOKEN || '';
+    const supplied = request.headers.authorization?.startsWith('Bearer ') ? request.headers.authorization.slice(7) : '';
+    if (!expected || supplied !== expected) return send(response, 401, { error: 'unauthorized' });
+    try {
+      const body = await readBody(request, 96_000);
+      const result = await prepareSelectedProposals(body);
+      const publishResponse = await fetch(`${base}/source-updates`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.SOLARMINER_INTELLIGENCE_TOKEN}`,
+          'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(result), signal: AbortSignal.timeout(90000),
+      });
+      const published = await publishResponse.json().catch(() => ({}));
+      if (!publishResponse.ok || published.status !== 'submitted') {
+        return send(response, publishResponse.status === 409 ? 409 : 502,
+          { error: typeof published.error === 'string' ? published.error : 'github_update_submission_failed' });
+      }
+      return send(response, 200, published);
+    } catch (error) {
+      const known = new Set(['apply_proposals_request_invalid', 'apply_proposal_invalid', 'github_source_base_changed',
+        'development_workspace_not_clean', 'analysis_busy', 'analysis_timeout', 'analysis_hourly_limit_reached',
+        'workspace_change_type_not_allowed', 'workspace_change_path_not_allowed', 'workspace_change_count_invalid',
+        'workspace_change_content_invalid', 'selected_proposals_too_large', 'isolated_gateway-python_tests_failed',
+        'isolated_intelligence_tests_failed', 'isolated_pwa_tests_failed', 'analysis_returned_no_text', 'development_workspace_unavailable']);
+      const reason = typeof error?.message === 'string' && known.has(error.message) ? error.message : 'intelligence_batch_validation_failed';
+      const status = ['github_source_base_changed', 'development_workspace_not_clean'].includes(reason) ? 409
+        : reason === 'analysis_timeout' ? 504 : 502;
+      return send(response, status, { error: reason });
+    }
   }
   if (request.method !== 'POST' || !['/v1/analyze', '/v1/develop'].includes(request.url)) return send(response, 404, { error: 'not_found' });
   const development = request.url === '/v1/develop';
@@ -810,4 +1119,4 @@ const server = http.createServer(async (request, response) => {
 server.requestTimeout = 130000;
 server.headersTimeout = 5000;
 server.listen(port, host);
-scheduleDailyReview();
+scheduleAnalysisChecks();

@@ -40,7 +40,7 @@ def request(action: str, operation_id: str | None = None, enabled: bool | None =
     elif action == "intelligence_workspace_tests":
         if operation_id is not None or enabled is not None or api_key is not None or model is not None:
             raise ValueError("intelligence_test_request_invalid")
-        if suite not in {"intelligence", "gateway-python"}:
+        if suite not in {"intelligence", "gateway-python", "pwa"}:
             raise ValueError("intelligence_test_suite_invalid")
         payload["suite"] = suite
     elif action == "intelligence_bootstrap_start":

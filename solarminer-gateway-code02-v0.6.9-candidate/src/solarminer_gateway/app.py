@@ -49,7 +49,7 @@ except ImportError:
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.296"
+PACKAGE_VERSION = "0.6.297"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -272,6 +272,30 @@ CREATE TABLE IF NOT EXISTS intelligence_reviews(
  id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
  review_kind TEXT NOT NULL CHECK(review_kind IN ('daily_engine_review')),
  report_text TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'scheduled_openclaude'
+);
+CREATE TABLE IF NOT EXISTS intelligence_analysis_settings(
+ topic_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)), updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS intelligence_analysis_runs(
+ id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, scheduled_for_utc TEXT NOT NULL, created_at TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('completed','no_findings','failed','skipped')),
+ title TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', findings_json TEXT NOT NULL DEFAULT '[]',
+ report_text TEXT NOT NULL DEFAULT '', base_commit TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '',
+ github_url TEXT NOT NULL DEFAULT '', github_sync_status TEXT NOT NULL DEFAULT 'pending',
+ UNIQUE(topic_id,scheduled_for_utc)
+);
+CREATE TABLE IF NOT EXISTS intelligence_analysis_proposals(
+ id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES intelligence_analysis_runs(id), topic_id TEXT NOT NULL,
+ title TEXT NOT NULL, observed TEXT NOT NULL, suggestion TEXT NOT NULL, evidence_json TEXT NOT NULL DEFAULT '[]',
+ files_json TEXT NOT NULL DEFAULT '[]', test_plan TEXT NOT NULL DEFAULT '', base_commit TEXT NOT NULL DEFAULT '',
+ decision TEXT NOT NULL DEFAULT 'pending' CHECK(decision IN ('pending','selected','rejected','applied')),
+ decision_at TEXT, rejection_reason TEXT NOT NULL DEFAULT '', applied_at TEXT, archived_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_intelligence_proposals_decision ON intelligence_analysis_proposals(decision,topic_id);
+CREATE TABLE IF NOT EXISTS intelligence_update_batches(
+ id TEXT PRIMARY KEY, utc_day TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','conflict')),
+ proposal_ids_json TEXT NOT NULL, base_commit TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+ completed_at TEXT, github_url TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS device_events(
  id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT NOT NULL, device_id TEXT NOT NULL,
@@ -1499,6 +1523,14 @@ def initialize() -> None:
         gateway_inventory_columns = {row[1] for row in conn.execute("PRAGMA table_info(gateway_device_inventory)")}
         if "product_id" not in gateway_inventory_columns:
             conn.execute("ALTER TABLE gateway_device_inventory ADD COLUMN product_id TEXT NOT NULL DEFAULT ''")
+        analysis_proposal_columns = {row[1] for row in conn.execute("PRAGMA table_info(intelligence_analysis_proposals)")}
+        if "archived_at" not in analysis_proposal_columns:
+            conn.execute("ALTER TABLE intelligence_analysis_proposals ADD COLUMN archived_at TEXT")
+        analysis_run_columns = {row[1] for row in conn.execute("PRAGMA table_info(intelligence_analysis_runs)")}
+        if "github_url" not in analysis_run_columns:
+            conn.execute("ALTER TABLE intelligence_analysis_runs ADD COLUMN github_url TEXT NOT NULL DEFAULT ''")
+        if "github_sync_status" not in analysis_run_columns:
+            conn.execute("ALTER TABLE intelligence_analysis_runs ADD COLUMN github_sync_status TEXT NOT NULL DEFAULT 'pending'")
         shelly_columns = {row[1] for row in conn.execute("PRAGMA table_info(shelly_devices)")}
         if "device_type" not in shelly_columns:
             conn.execute("ALTER TABLE shelly_devices ADD COLUMN device_type TEXT NOT NULL DEFAULT 'smart'")
@@ -1522,6 +1554,9 @@ def initialize() -> None:
         conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(12,?)", (utcnow(),))
         conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(13,?)", (utcnow(),))
         conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(14,?)", (utcnow(),))
+        for topic_id in INTELLIGENCE_ANALYSIS_TOPICS:
+            conn.execute("INSERT OR IGNORE INTO intelligence_analysis_settings(topic_id,enabled,updated_at) VALUES(?,1,?)",
+                         (topic_id, utcnow()))
         _upsert_smart_product_catalog(conn, manufacturer="Shelly", protocol="shelly_bluetooth_gateway",
             product_code="family:blu-gateway", product_name="Shelly BLU Gateway (modelo por confirmar)",
             device_kind="smart_blugw", capabilities=["bluetooth_gateway"], source="manufacturer_family",
@@ -2983,13 +3018,78 @@ class IntelligenceAgentAuditEvent(BaseModel):
 
 class IntelligenceWorkspaceTestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    suite: Literal["intelligence", "gateway-python"]
+    suite: Literal["intelligence", "gateway-python", "pwa"]
 
 
-class IntelligenceReviewCreate(BaseModel):
+INTELLIGENCE_ANALYSIS_TOPICS = {
+    "readings": ("Qualidade e continuidade das leituras", "00:05"),
+    "solar_forecast": ("Precisão da previsão solar", "04:05"),
+    "gateway_communication": ("Comunicação e desempenho do Gateway", "08:05"),
+    "automations": ("Fiabilidade dos automatismos", "12:05"),
+    "software_quality": ("Qualidade do software e regressões", "16:05"),
+    "surplus_management": ("Gestão de excedentes e autoconsumo", "20:05"),
+}
+
+
+class IntelligenceAnalysisSettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    review_kind: StrictStr = Field(pattern=r"^daily_engine_review$")
-    report_text: StrictStr = Field(min_length=40, max_length=20000)
+    analyses: dict[StrictStr, bool]
+
+
+class IntelligenceFindingCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    title: StrictStr = Field(min_length=1, max_length=180)
+    observed: StrictStr = Field(min_length=1, max_length=4000)
+    suggestion: StrictStr = Field(min_length=1, max_length=4000)
+    evidence: list[StrictStr] = Field(default_factory=list, max_length=12)
+    files: list[StrictStr] = Field(default_factory=list, max_length=24)
+    test_plan: StrictStr = Field(default="", max_length=2000)
+
+
+class IntelligenceAnalysisCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    topic_id: StrictStr
+    scheduled_for_utc: StrictStr = Field(min_length=20, max_length=40)
+    title: StrictStr = Field(min_length=1, max_length=180)
+    summary: StrictStr = Field(min_length=1, max_length=4000)
+    report_text: StrictStr = Field(min_length=1, max_length=20000)
+    base_commit: StrictStr = Field(default="", max_length=64, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})?$")
+    status: Literal["completed", "no_findings", "failed", "skipped"] = "completed"
+    error_code: StrictStr = Field(default="", max_length=80, pattern=r"^[A-Za-z0-9_.:-]*$")
+    findings: list[IntelligenceFindingCreate] = Field(default_factory=list, max_length=12)
+
+
+class IntelligenceProposalDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    decision: Literal["selected", "rejected"]
+    rejection_reason: StrictStr = Field(default="", max_length=500)
+
+
+class IntelligenceProposalBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    proposal_ids: list[StrictStr] = Field(min_length=1, max_length=72)
+
+
+class IntelligenceSourceChange(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: StrictStr = Field(min_length=1, max_length=240)
+    status: Literal["added", "modified", "removed"]
+    content: StrictStr | None = Field(default=None, max_length=512000)
+
+
+class IntelligenceSourceProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: StrictStr = Field(min_length=36, max_length=36)
+    title: StrictStr = Field(min_length=1, max_length=180)
+
+
+class IntelligenceSourceUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    batch_id: StrictStr = Field(min_length=36, max_length=36)
+    base_commit: StrictStr = Field(pattern=r"^[0-9a-f]{40}$")
+    changes: list[IntelligenceSourceChange] = Field(min_length=1, max_length=64)
+    proposals: list[IntelligenceSourceProposal] = Field(min_length=1, max_length=72)
+    test_suites: list[Literal["intelligence", "gateway-python", "pwa"]] = Field(min_length=3, max_length=3)
 
 
 class BootstrapOwner(BaseModel):
@@ -3595,52 +3695,377 @@ def _intelligence_redact_report(value: str) -> str:
     return value[:20000]
 
 
-@app.post("/api/v1/intelligence/reviews", status_code=201)
-def intelligence_review_create(
-    payload: IntelligenceReviewCreate,
-    identity: dict[str, str] = Depends(_intelligence_service_identity),
-) -> dict[str, Any]:
-    """Persist one bounded, redacted, append-only automatic review per 20 hours."""
-    now = datetime.now(timezone.utc)
-    cutoff = (now - timedelta(hours=20)).isoformat()
-    report = _intelligence_redact_report(payload.report_text)
-    with db() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        recent = conn.execute("SELECT id,created_at FROM intelligence_reviews WHERE created_at>=? "
-                              "ORDER BY id DESC LIMIT 1", (cutoff,)).fetchone()
-        if recent:
-            audit(conn, None, "intelligence.review.create", identity["service_id"], "rate_limited",
-                  {"review_kind": payload.review_kind, "existing_review_id": recent["id"]})
-            conn.commit()
-            raise HTTPException(429, "intelligence_daily_review_already_recorded")
-        created_at = now.isoformat()
-        cursor = conn.execute("INSERT INTO intelligence_reviews(created_at,review_kind,report_text) VALUES(?,?,?)",
-                              (created_at, payload.review_kind, report))
-        review_id = cursor.lastrowid
-        audit(conn, None, "intelligence.review.create", identity["service_id"], "success",
-              {"review_kind": payload.review_kind, "review_id": review_id, "report_characters": len(report)})
-        conn.commit()
-    return {"status": "recorded", "review_id": review_id, "created_at": created_at}
+def _owner_intelligence_session(conn: sqlite3.Connection, session: dict[str, Any]) -> dict[str, Any]:
+    _require_owner(session, conn)
+    actor = _revalidate_actor(conn, session, "manage_gateway")
+    if actor["role"] != "owner":
+        raise HTTPException(403, "owner_required")
+    return actor
 
 
-@app.get("/api/v1/intelligence/reviews")
-def intelligence_reviews(
-    limit: int = 10,
+@app.get("/api/v1/intelligence/analysis-settings")
+def intelligence_analysis_settings(
     session: dict[str, Any] = Depends(require_permission("manage_gateway")),
 ) -> dict[str, Any]:
-    if isinstance(limit, bool) or not 1 <= limit <= 30:
-        raise HTTPException(422, "review_limit_must_be_1_to_30")
     with db() as conn:
-        _require_owner(session, conn)
-        actor = _revalidate_actor(conn, session, "manage_gateway")
-        if actor["role"] != "owner":
-            raise HTTPException(403, "owner_required")
-        rows = conn.execute("SELECT id,created_at,review_kind,report_text FROM intelligence_reviews "
-                            "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        audit(conn, session["user_id"], "intelligence.review.read", "scheduled_reviews", "success",
-              {"review_count": len(rows)})
-    return {"reviews": [dict(row) for row in rows], "count": len(rows),
-            "generation": "automatic_once_per_day", "status": "proposal_only"}
+        _owner_intelligence_session(conn, session)
+        rows = conn.execute("SELECT topic_id,enabled,updated_at FROM intelligence_analysis_settings").fetchall()
+        audit(conn, session["user_id"], "intelligence.analysis_settings.read", "scheduled_analyses", "success")
+    settings = {row["topic_id"]: bool(row["enabled"]) for row in rows}
+    return {"analyses": [{"id": topic_id, "title": title, "time_utc": time_utc,
+                          "enabled": settings.get(topic_id, True)}
+                         for topic_id, (title, time_utc) in INTELLIGENCE_ANALYSIS_TOPICS.items()],
+            "timezone": "UTC", "timeout_seconds": 7200}
+
+
+@app.put("/api/v1/intelligence/analysis-settings")
+def intelligence_analysis_settings_update(
+    payload: IntelligenceAnalysisSettingsUpdate,
+    session: dict[str, Any] = Depends(require_permission("manage_gateway")),
+) -> dict[str, Any]:
+    if set(payload.analyses) != set(INTELLIGENCE_ANALYSIS_TOPICS) or any(type(value) is not bool for value in payload.analyses.values()):
+        raise HTTPException(422, "all_six_analysis_toggles_required")
+    now = utcnow()
+    with db() as conn:
+        actor = _owner_intelligence_session(conn, session)
+        conn.execute("BEGIN IMMEDIATE")
+        for topic_id, enabled in payload.analyses.items():
+            conn.execute("INSERT INTO intelligence_analysis_settings(topic_id,enabled,updated_at) VALUES(?,?,?) "
+                         "ON CONFLICT(topic_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at",
+                         (topic_id, int(enabled), now))
+        audit(conn, actor["user_id"], "intelligence.analysis_settings.update", "scheduled_analyses", "success",
+              {"enabled_topics": [key for key, enabled in payload.analyses.items() if enabled]})
+        conn.commit()
+    return {"status": "saved", "updated_at": now}
+
+
+@app.get("/api/v1/intelligence/analysis-schedule")
+def intelligence_analysis_schedule(
+    identity: dict[str, str] = Depends(_intelligence_service_identity),
+) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with db() as conn:
+        rows = conn.execute("SELECT topic_id,enabled FROM intelligence_analysis_settings").fetchall()
+        recorded = conn.execute("SELECT topic_id,scheduled_for_utc FROM intelligence_analysis_runs "
+                                "WHERE scheduled_for_utc>=? ORDER BY scheduled_for_utc", (day_start,)).fetchall()
+        audit(conn, None, "intelligence.analysis_schedule.read", identity["service_id"], "success",
+              {"label": identity["label"]})
+    enabled = {row["topic_id"]: bool(row["enabled"]) for row in rows}
+    return {"timezone": "UTC", "timeout_seconds": 7200,
+            "analyses": [{"id": key, "title": value[0], "time_utc": value[1],
+                          "enabled": enabled.get(key, True)}
+                         for key, value in INTELLIGENCE_ANALYSIS_TOPICS.items()],
+            "recorded_slots": [{"topic_id": row["topic_id"], "scheduled_for_utc": row["scheduled_for_utc"]}
+                               for row in recorded]}
+
+
+@app.post("/api/v1/intelligence/analyses", status_code=201)
+def intelligence_analysis_create(
+    payload: IntelligenceAnalysisCreate,
+    identity: dict[str, str] = Depends(_intelligence_service_identity),
+) -> dict[str, Any]:
+    if payload.topic_id not in INTELLIGENCE_ANALYSIS_TOPICS:
+        raise HTTPException(422, "unknown_analysis_topic")
+    try:
+        scheduled = datetime.fromisoformat(payload.scheduled_for_utc.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(422, "scheduled_time_invalid") from exc
+    title, slot = INTELLIGENCE_ANALYSIS_TOPICS[payload.topic_id]
+    hour, minute = (int(value) for value in slot.split(":"))
+    if scheduled.utcoffset() != timedelta(0) or scheduled.hour != hour or scheduled.minute != minute or scheduled.second != 0:
+        raise HTTPException(422, "scheduled_time_must_match_topic_utc_slot")
+    scheduled_text = scheduled.astimezone(timezone.utc).isoformat()
+    run_id = str(uuid.uuid4())
+    created = utcnow()
+    status_text = payload.status if payload.status in {"failed", "skipped"} else "completed" if payload.findings else "no_findings"
+    findings = [item.model_dump() for item in payload.findings]
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("INSERT INTO intelligence_analysis_runs(id,topic_id,scheduled_for_utc,created_at,status,title,summary,findings_json,report_text,base_commit,error_code) "
+                         "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                         (run_id, payload.topic_id, scheduled_text, created, status_text,
+                          payload.title.strip(), payload.summary.strip(), json.dumps(findings, ensure_ascii=False),
+                          _intelligence_redact_report(payload.report_text), payload.base_commit, payload.error_code))
+        except sqlite3.IntegrityError as exc:
+            conn.rollback()
+            raise HTTPException(409, "analysis_slot_already_recorded") from exc
+        for finding in payload.findings:
+            conn.execute("INSERT INTO intelligence_analysis_proposals(id,run_id,topic_id,title,observed,suggestion,evidence_json,files_json,test_plan,base_commit) "
+                         "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                         (str(uuid.uuid4()), run_id, payload.topic_id, finding.title.strip(), finding.observed.strip(),
+                          finding.suggestion.strip(), json.dumps(finding.evidence, ensure_ascii=False),
+                          json.dumps(finding.files, ensure_ascii=False), finding.test_plan.strip(), payload.base_commit))
+        audit(conn, None, "intelligence.analysis.create", identity["service_id"], "success",
+              {"topic_id": payload.topic_id, "run_id": run_id, "finding_count": len(findings),
+               "scheduled_for_utc": scheduled_text})
+        conn.commit()
+    github_url = ""
+    github_sync_status = "not_configured"
+    try:
+        github_url = error_reporting.publish_intelligence_analysis(
+            run_id=run_id, topic=title, scheduled_at=scheduled_text,
+            report=payload.report_text, proposals=findings, base_commit=payload.base_commit) or ""
+        github_sync_status = "recorded" if github_url else "not_configured"
+    except (OSError, ValueError, RuntimeError, TimeoutError, json.JSONDecodeError, HTTPError, URLError) as exc:
+        github_sync_status = "failed"
+        LOG.warning("Intelligence report GitHub sync failed reason=%s", type(exc).__name__)
+    with db() as conn:
+        conn.execute("UPDATE intelligence_analysis_runs SET github_url=?,github_sync_status=? WHERE id=?",
+                     (github_url, github_sync_status, run_id))
+        audit(conn, None, "intelligence.analysis.github_sync", identity["service_id"], github_sync_status,
+              {"topic_id": payload.topic_id, "run_id": run_id})
+    return {"status": status_text, "run_id": run_id, "topic_id": payload.topic_id,
+            "title": title, "created_at": created, "finding_count": len(findings),
+            "github_sync_status": github_sync_status, "github_url": github_url}
+
+
+@app.get("/api/v1/intelligence/analyses")
+def intelligence_analysis_list(
+    limit: int = 30,
+    session: dict[str, Any] = Depends(require_permission("manage_gateway")),
+) -> dict[str, Any]:
+    if isinstance(limit, bool) or not 1 <= limit <= 100:
+        raise HTTPException(422, "analysis_limit_must_be_1_to_100")
+    with db() as conn:
+        _owner_intelligence_session(conn, session)
+        rows = conn.execute("SELECT * FROM intelligence_analysis_runs ORDER BY scheduled_for_utc DESC,id DESC LIMIT ?",
+                            (limit,)).fetchall()
+        run_ids = [row["id"] for row in rows]
+        proposals = []
+        if run_ids:
+            marks = ",".join("?" for _ in run_ids)
+            proposals = conn.execute(f"SELECT * FROM intelligence_analysis_proposals WHERE run_id IN ({marks}) AND archived_at IS NULL "
+                                      "ORDER BY rowid", run_ids).fetchall()
+        audit(conn, session["user_id"], "intelligence.analysis.read", "scheduled_analyses", "success",
+              {"run_count": len(rows)})
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    for row in proposals:
+        proposal = dict(row)
+        for field in ("evidence_json", "files_json"):
+            try: proposal[field.removesuffix("_json")] = json.loads(proposal.pop(field))
+            except (TypeError, json.JSONDecodeError): proposal[field.removesuffix("_json")] = []
+        by_run.setdefault(proposal["run_id"], []).append(proposal)
+    analyses = []
+    for row in rows:
+        item = dict(row)
+        item["topic_title"] = INTELLIGENCE_ANALYSIS_TOPICS.get(item["topic_id"], (item["topic_id"], ""))[0]
+        item["findings"] = by_run.get(item["id"], [])
+        analyses.append(item)
+    return {"analyses": analyses, "count": len(analyses)}
+
+
+@app.patch("/api/v1/intelligence/proposals/{proposal_id}/decision")
+def intelligence_proposal_decision(
+    proposal_id: str,
+    payload: IntelligenceProposalDecision,
+    session: dict[str, Any] = Depends(require_permission("manage_gateway")),
+) -> dict[str, Any]:
+    if not re.fullmatch(r"[0-9a-f-]{36}", proposal_id, re.IGNORECASE):
+        raise HTTPException(422, "proposal_id_invalid")
+    now = utcnow()
+    reason = _intelligence_redact_report(payload.rejection_reason).strip() if payload.rejection_reason else ""
+    with db() as conn:
+        actor = _owner_intelligence_session(conn, session)
+        conn.execute("BEGIN IMMEDIATE")
+        proposal = conn.execute("SELECT p.decision,p.title,r.github_url FROM intelligence_analysis_proposals p "
+                                "JOIN intelligence_analysis_runs r ON r.id=p.run_id WHERE p.id=?", (proposal_id,)).fetchone()
+        if not proposal:
+            conn.rollback()
+            raise HTTPException(404, "proposal_not_found")
+        if proposal["decision"] == "applied":
+            conn.rollback()
+            raise HTTPException(409, "proposal_already_applied")
+        conn.execute("UPDATE intelligence_analysis_proposals SET decision=?,decision_at=?,rejection_reason=? WHERE id=?",
+                     (payload.decision, now, reason if payload.decision == "rejected" else "", proposal_id))
+        audit(conn, actor["user_id"], "intelligence.proposal.decision", proposal_id, "success",
+              {"decision": payload.decision, "has_rejection_reason": bool(reason)})
+        conn.commit()
+    github_url = ""
+    github_sync_status = "not_configured"
+    try:
+        github_url = error_reporting.append_intelligence_decision(
+            issue_url=proposal["github_url"], proposal_id=proposal_id, title=proposal["title"],
+            decision=payload.decision, reason=reason) or ""
+        github_sync_status = "recorded" if github_url else "not_configured"
+    except (OSError, ValueError, RuntimeError, TimeoutError, json.JSONDecodeError, HTTPError, URLError) as exc:
+        github_sync_status = "failed"
+        LOG.warning("Intelligence decision GitHub sync failed reason=%s", type(exc).__name__)
+    with db() as conn:
+        audit(conn, session["user_id"], "intelligence.proposal.github_sync", proposal_id, github_sync_status,
+              {"decision": payload.decision})
+    return {"status": "saved", "proposal_id": proposal_id, "decision": payload.decision,
+            "decision_at": now, "github_sync_status": github_sync_status, "github_url": github_url}
+
+
+def _run_intelligence_update_batch(batch_id: str, proposal_ids: list[str], base_commit: str) -> None:
+    """Ask the local Intelligence worker to validate and submit one selected batch."""
+    try:
+        with db() as conn:
+            conn.execute("UPDATE intelligence_update_batches SET status='running' WHERE id=? AND status='queued'", (batch_id,))
+        local_token = _read_intelligence_local_token()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", local_token):
+            raise RuntimeError("intelligence_local_credential_invalid")
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT id,title,observed,suggestion,files_json,test_plan,base_commit FROM intelligence_analysis_proposals "
+                "WHERE id IN (" + ",".join("?" for _ in proposal_ids) + ") AND decision='selected'",
+                proposal_ids,
+            ).fetchall()
+        if len(rows) != len(proposal_ids):
+            raise RuntimeError("selected_proposals_changed")
+        proposals = []
+        for row in rows:
+            if row["base_commit"] != base_commit:
+                raise RuntimeError("proposal_base_commit_mismatch")
+            proposals.append({"id": row["id"], "title": row["title"], "observed": row["observed"],
+                              "suggestion": row["suggestion"], "files": json.loads(row["files_json"]),
+                              "test_plan": row["test_plan"]})
+        connection = http.client.HTTPConnection("127.0.0.1", 8765, timeout=7200)
+        try:
+            connection.request("POST", "/v1/apply-proposals", body=json.dumps({
+                "batch_id": batch_id, "base_commit": base_commit, "proposals": proposals,
+            }), headers={"Authorization": f"Bearer {local_token}", "Content-Type": "application/json",
+                         "Accept": "application/json"})
+            response = connection.getresponse()
+            result = json.loads(response.read(256_000).decode("utf-8"))
+        finally:
+            connection.close()
+        if response.status != 200 or not isinstance(result, dict) or result.get("status") != "submitted":
+            reason = result.get("error") if isinstance(result, dict) else None
+            raise RuntimeError(reason if isinstance(reason, str) else "intelligence_batch_submission_failed")
+        with db() as conn:
+            conn.execute("UPDATE intelligence_update_batches SET github_url=? WHERE id=?",
+                         (result.get("pull_request_url", ""), batch_id))
+        release_result = error_reporting.finalize_intelligence_code_update(
+            pull_request_number=result["pull_request_number"], commit_sha=result["commit_sha"],
+            base_commit=base_commit)
+        with db() as conn:
+            conn.execute("UPDATE intelligence_update_batches SET status='completed',completed_at=?,github_url=?,error_code='' WHERE id=?",
+                         (utcnow(), result.get("pull_request_url", ""), batch_id))
+            conn.executemany("UPDATE intelligence_analysis_proposals SET decision='applied',decision_at=?,applied_at=? WHERE id=? AND decision='selected'",
+                             [(utcnow(), utcnow(), item) for item in proposal_ids])
+            audit(conn, None, "intelligence.update_batch", batch_id, "completed",
+                  {"proposal_count": len(proposal_ids), "base_commit": base_commit,
+                   "merge_commit": release_result.get("merge_commit"),
+                   "official_workflows": release_result.get("official_workflows", [])})
+    except Exception as exc:
+        reason = str(exc) if re.fullmatch(r"[a-z0-9_]{1,80}", str(exc)) else "intelligence_batch_failed"
+        status_text = "conflict" if reason == "github_source_base_changed" else "failed"
+        with db() as conn:
+            if isinstance(exc, error_reporting.IntelligenceSourceUpdateError) and exc.merged:
+                conn.executemany("UPDATE intelligence_analysis_proposals SET decision='applied',decision_at=?,applied_at=? WHERE id=? AND decision='selected'",
+                                 [(utcnow(), utcnow(), item) for item in proposal_ids])
+            conn.execute("UPDATE intelligence_update_batches SET status=?,completed_at=?,error_code=? WHERE id=?",
+                         (status_text, utcnow(), reason, batch_id))
+            audit(conn, None, "intelligence.update_batch", batch_id, status_text, {"reason": reason})
+        LOG.warning("Intelligence update batch failed reason=%s", reason)
+
+
+@app.post("/api/v1/intelligence/update-batches", status_code=202)
+def intelligence_update_batch_create(
+    payload: IntelligenceProposalBatchRequest,
+    background_tasks: BackgroundTasks,
+    session: dict[str, Any] = Depends(require_permission("manage_gateway")),
+) -> dict[str, Any]:
+    ids = payload.proposal_ids
+    if len(set(ids)) != len(ids) or any(not re.fullmatch(r"[0-9a-f-]{36}", item, re.IGNORECASE) for item in ids):
+        raise HTTPException(422, "proposal_ids_invalid")
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    batch_id = str(uuid.uuid4())
+    created = utcnow()
+    with db() as conn:
+        actor = _owner_intelligence_session(conn, session)
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("SELECT id,decision,base_commit FROM intelligence_analysis_proposals WHERE id IN (" +
+                            ",".join("?" for _ in ids) + ")", ids).fetchall()
+        if len(rows) != len(ids) or any(row["decision"] != "selected" for row in rows):
+            conn.rollback()
+            raise HTTPException(409, "all_proposals_must_be_selected")
+        bases = {row["base_commit"] for row in rows}
+        if len(bases) != 1 or not re.fullmatch(r"[0-9a-f]{40}", next(iter(bases), "")):
+            conn.rollback()
+            raise HTTPException(409, "selected_proposals_need_same_github_base")
+        base_commit = next(iter(bases))
+        used = conn.execute("SELECT 1 FROM intelligence_update_batches WHERE utc_day=? AND (status IN ('queued','running','completed') OR github_url<>'') LIMIT 1",
+                            (day,)).fetchone()
+        if used:
+            conn.rollback()
+            raise HTTPException(409, "daily_update_batch_already_used")
+        conn.execute("INSERT INTO intelligence_update_batches(id,utc_day,status,proposal_ids_json,base_commit,created_at) VALUES(?,?,'queued',?,?,?)",
+                     (batch_id, day, json.dumps(ids), base_commit, created))
+        audit(conn, actor["user_id"], "intelligence.update_batch", batch_id, "queued",
+              {"proposal_count": len(ids), "base_commit": base_commit})
+        conn.commit()
+    background_tasks.add_task(_run_intelligence_update_batch, batch_id, ids, base_commit)
+    return {"batch_id": batch_id, "status": "queued", "proposal_count": len(ids)}
+
+
+@app.get("/api/v1/intelligence/update-batches/{batch_id}")
+def intelligence_update_batch_read(
+    batch_id: str,
+    session: dict[str, Any] = Depends(require_permission("manage_gateway")),
+) -> dict[str, Any]:
+    if not re.fullmatch(r"[0-9a-f-]{36}", batch_id, re.IGNORECASE):
+        raise HTTPException(422, "batch_id_invalid")
+    with db() as conn:
+        _owner_intelligence_session(conn, session)
+        row = conn.execute("SELECT * FROM intelligence_update_batches WHERE id=?", (batch_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "update_batch_not_found")
+        audit(conn, session["user_id"], "intelligence.update_batch.read", batch_id, "success")
+    return dict(row)
+
+
+@app.post("/api/v1/intelligence/source-updates")
+def intelligence_source_update_submit(
+    payload: IntelligenceSourceUpdateRequest,
+    identity: dict[str, str] = Depends(_intelligence_service_identity),
+) -> dict[str, Any]:
+    """Publish an isolated, tested, Owner-selected code diff as a GitHub PR."""
+    if len({item.path for item in payload.changes}) != len(payload.changes) or len({item.id for item in payload.proposals}) != len(payload.proposals):
+        raise HTTPException(422, "source_update_duplicates_invalid")
+    if len({item.id for item in payload.proposals}) != len(payload.proposals):
+        raise HTTPException(422, "source_update_proposals_invalid")
+    with db() as conn:
+        batch = conn.execute("SELECT status,base_commit,proposal_ids_json FROM intelligence_update_batches WHERE id=?",
+                             (payload.batch_id,)).fetchone()
+        if not batch or batch["status"] != "running":
+            raise HTTPException(409, "source_update_batch_not_running")
+        if batch["base_commit"] != payload.base_commit:
+            raise HTTPException(409, "source_update_base_mismatch")
+        try:
+            expected_ids = set(json.loads(batch["proposal_ids_json"]))
+        except (TypeError, json.JSONDecodeError):
+            raise HTTPException(500, "source_update_batch_record_invalid")
+        if expected_ids != {item.id for item in payload.proposals}:
+            raise HTTPException(409, "source_update_proposals_mismatch")
+        rows = conn.execute("SELECT id,decision,base_commit FROM intelligence_analysis_proposals WHERE id IN (" +
+                            ",".join("?" for _ in expected_ids) + ")", tuple(expected_ids)).fetchall()
+        if len(rows) != len(expected_ids) or any(row["decision"] != "selected" or row["base_commit"] != payload.base_commit for row in rows):
+            raise HTTPException(409, "source_update_proposal_state_changed")
+        audit(conn, None, "intelligence.source_update.submit", identity["service_id"], "started",
+              {"batch_id": payload.batch_id, "proposal_count": len(expected_ids),
+               "change_count": len(payload.changes), "test_suites": payload.test_suites})
+    if set(payload.test_suites) != {"gateway-python", "intelligence", "pwa"}:
+        raise HTTPException(422, "source_update_tests_incomplete")
+    try:
+        result = error_reporting.publish_intelligence_code_update(
+            batch_id=payload.batch_id, base_commit=payload.base_commit,
+            changes=[item.model_dump() for item in payload.changes],
+            proposals=[item.model_dump() for item in payload.proposals])
+    except (OSError, ValueError, RuntimeError, TimeoutError, json.JSONDecodeError, HTTPError, URLError) as exc:
+        reason = str(exc) if re.fullmatch(r"[a-z0-9_]{1,80}", str(exc)) else "github_source_update_failed"
+        with db() as conn:
+            audit(conn, None, "intelligence.source_update.submit", identity["service_id"], "failed",
+                  {"batch_id": payload.batch_id, "reason": reason})
+        raise HTTPException(503, reason) from exc
+    with db() as conn:
+        audit(conn, None, "intelligence.source_update.submit", identity["service_id"], "success",
+              {"batch_id": payload.batch_id, "pull_request_url": result["pull_request_url"],
+               "commit_sha": result["commit_sha"]})
+    return {"status": "submitted", **result}
 
 
 @app.post("/api/v1/intelligence/agent-events", status_code=201)
