@@ -5,6 +5,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from subprocess import CompletedProcess
 
 
 ROOT = Path(__file__).parents[1]
@@ -14,6 +15,7 @@ bootstrap_state = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bootstrap_state)
 sys.path.insert(0, str(ROOT / "src"))
 from solarminer_gateway.intelligence_ollama_pull import pull_model, query_model_state
+from solarminer_gateway.intelligence_npm_ci import run_npm_ci
 
 
 def test_bootstrap_state_persists_completed_stages_and_resumes_after_failure(tmp_path):
@@ -68,6 +70,74 @@ def test_intelligence_sdk_service_does_not_apply_unverified_cpu_or_memory_hard_c
     assert "MemoryMax=" not in service
     assert "CPUQuota=" not in service
     assert "OLLAMA_NUM_PARALLEL=1" in (ROOT / "packaging" / "solarminer-intelligence-bootstrap").read_text(encoding="utf-8")
+
+
+def test_openclaude_install_retries_transient_registry_failures_and_surfaces_safe_cause():
+    bootstrap = (ROOT / "packaging" / "solarminer-intelligence-bootstrap").read_text(encoding="utf-8")
+    assert "intelligence_npm_ci" in bootstrap
+    assert "after three attempts" not in bootstrap
+    assert "após três tentativas (npm: $NPM_ERROR_CODE)" in bootstrap
+    assert "NPM_CONFIG_FETCH_RETRIES=2" in bootstrap
+    assert "NPM_CONFIG_FETCH_TIMEOUT=120000" in bootstrap
+    assert "--fetch-retries=2" in bootstrap
+
+
+def test_openclaude_npm_ci_retries_transient_failure_and_keeps_registry_details_out_of_ui(tmp_path):
+    status_path = tmp_path / "bootstrap-status.json"
+    log_path = tmp_path / "bootstrap.log"
+    responses = iter([
+        CompletedProcess([], 1, "npm error code ECONNREFUSED\nnpm error request https://registry.npmjs.org/pkg?token=secret\n", ""),
+        CompletedProcess([], 0, "installed\n", ""),
+    ])
+    delays = []
+
+    error = run_npm_ci(
+        ["npm", "ci"], log_path=log_path, status_path=status_path,
+        run=lambda *_args, **_kwargs: next(responses), delay=delays.append,
+    )
+
+    assert error is None
+    assert delays == [2]
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+    assert status["message"] == "npm ci falhou (ECONNREFUSED); nova tentativa 2/3."
+    assert "secret" not in status["message"]
+    assert "token=secret" in log_path.read_text(encoding="utf-8")
+
+
+def test_openclaude_npm_ci_stops_after_bounded_attempts_and_reports_error_code(tmp_path):
+    status_path = tmp_path / "bootstrap-status.json"
+    log_path = tmp_path / "bootstrap.log"
+    calls = []
+    delays = []
+
+    error = run_npm_ci(
+        ["npm", "ci"], log_path=log_path, status_path=status_path,
+        run=lambda *_args, **_kwargs: calls.append(1) or CompletedProcess([], 1, "npm error code ETIMEDOUT\n", ""),
+        delay=delays.append,
+    )
+
+    assert error == "ETIMEDOUT"
+    assert len(calls) == 3
+    assert delays == [2, 4]
+    assert "ETIMEDOUT" in log_path.read_text(encoding="utf-8")
+
+
+def test_openclaude_npm_ci_converts_attempt_timeout_to_explicit_failure(tmp_path):
+    status_path = tmp_path / "bootstrap-status.json"
+    log_path = tmp_path / "bootstrap.log"
+
+    # subprocess.TimeoutExpired is the specific exception handled by the runner.
+    import subprocess
+    def timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["npm", "ci"], 1800, output="partial output")
+
+    error = run_npm_ci(
+        ["npm", "ci"], log_path=log_path, status_path=status_path,
+        attempts=1, run=timeout,
+    )
+
+    assert error == "ETIMEDOUT"
+    assert "30-minute attempt timeout" in log_path.read_text(encoding="utf-8")
 
 
 def test_ollama_model_pull_retries_a_dropped_stream_and_finishes_from_cached_layers(tmp_path):
