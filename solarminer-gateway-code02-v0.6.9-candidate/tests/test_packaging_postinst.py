@@ -199,9 +199,9 @@ def test_scheduled_analysis_context_policy_is_installed_with_the_mcp_server():
 
 def test_gateway_release_version_is_consistent_across_package_entrypoints():
     root = Path(__file__).parents[1]
-    assert "Version: 0.6.299" in (root / "packaging" / "control").read_text(encoding="utf-8")
-    assert 'PACKAGE_VERSION = "0.6.299"' in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
-    assert "TARGET_VERSION=0.6.299" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
+    assert "Version: 0.6.300" in (root / "packaging" / "control").read_text(encoding="utf-8")
+    assert 'PACKAGE_VERSION = "0.6.300"' in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
+    assert "TARGET_VERSION=0.6.300" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
 
 
 def test_debian_package_builder_sets_installed_size_and_release_verifies_it():
@@ -209,6 +209,8 @@ def test_debian_package_builder_sets_installed_size_and_release_verifies_it():
     build = (root / "packaging" / "build-deb.sh").read_text(encoding="utf-8")
     workflow = (root.parent / ".github" / "workflows" / "gateway-release.yml").read_text(encoding="utf-8")
     assert "INSTALLED_SIZE=$(du -sk --exclude=DEBIAN \"$STAGE\" | awk '{print $1}')" in build
+    assert 'RUNTIME_NODE_MODULES_KB=$(du -sk "$RUNTIME_NODE_MODULES"' in build
+    assert "INSTALLED_SIZE=$((INSTALLED_SIZE + RUNTIME_NODE_MODULES_KB))" in build
     assert 'print "Installed-Size: " size' in build
     assert '"$STAGE/DEBIAN/control.tmp"' in build
     assert 'dpkg-deb -f "$PACKAGE" Installed-Size' in workflow

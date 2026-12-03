@@ -197,8 +197,7 @@ jobs:
         working-directory: solarminer-gateway-code02-v0.6.9-candidate
         run: |
           set -euxo pipefail
-          SDK_ROOT="$(mktemp -d)"
-          cp packaging/intelligence-runtime/package.json packaging/intelligence-runtime/package-lock.json "$SDK_ROOT/"
+          SDK_ROOT="$PWD/packaging/intelligence-runtime"
           timeout --signal=TERM --kill-after=30s 600s npm ci --prefix "$SDK_ROOT" --omit=dev --no-audit --no-fund
           node tools/solarminer_intelligence_mcp/patch-openclaude-sdk-errors.mjs \
             "$SDK_ROOT/node_modules/@twigpine/openclaude/dist/sdk.mjs"
@@ -249,7 +248,8 @@ jobs:
             './usr/lib/solarminer-gateway/solarminer_gateway/intelligence_health.py' \
             './usr/share/solarminer/intelligence-agent/agent-service.mjs' \
             './usr/share/solarminer/intelligence-agent/sdk-diagnostics.mjs' \
-            './usr/share/solarminer/intelligence-agent/patch-openclaude-sdk-errors.mjs'; do
+            './usr/share/solarminer/intelligence-agent/patch-openclaude-sdk-errors.mjs' \
+            './usr/share/solarminer/intelligence-agent/npm-runtime/openclaude-node-modules.tar.xz'; do
             grep -F "$EXPECTED" <<< "$CONTENTS"
           done
           for UNIT in solarminer-intelligence.service solarminer-intelligence-bootstrap-broker.socket solarminer-admin-terminal.socket; do

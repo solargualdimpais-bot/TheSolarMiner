@@ -233,23 +233,48 @@ if [ -x "$APP_DIR/node_modules/.bin/openclaude" ]; then
     if [ "$INSTALLED_LOCK_SHA256" = "$LOCK_SHA256" ]; then OPENCLAUDE_READY=1; fi ;; esac
 fi
 if [ "$OPENCLAUDE_READY" -ne 1 ]; then
-  log "A instalar o grafo OpenClaude/MCP fixado pelo package-lock após validar a integração local."
+  log "A preparar o grafo OpenClaude/MCP fixado pelo package-lock após validar a integração local."
   chown solarminer-intelligence:solarminer-intelligence "$APP_DIR"
-  if ! NPM_ERROR_CODE=$(PYTHONPATH=/usr/lib/solarminer-gateway python3 -m solarminer_gateway.intelligence_npm_ci \
-    --status "$STATUS_FILE" --log "$LOG" -- \
-    runuser -u solarminer-intelligence -- env \
-      HOME=/var/lib/solarminer-intelligence/home \
-      PATH="$NODE_DIR/bin:/usr/bin:/bin" \
-      NPM_CONFIG_FETCH_RETRIES=2 \
-      NPM_CONFIG_FETCH_RETRY_MINTIMEOUT=1000 \
-      NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=10000 \
-      NPM_CONFIG_FETCH_TIMEOUT=120000 \
-      "$NODE_DIR/bin/npm" ci --prefix "$APP_DIR" --omit=dev --no-audit --no-fund \
-        --fetch-retries=2 --fetch-retry-mintimeout=1000 --fetch-retry-maxtimeout=10000 \
-        --fetch-timeout=120000)
-  then
-    [ -n "$NPM_ERROR_CODE" ] || NPM_ERROR_CODE=unknown
-    fail "npm ci OpenClaude/MCP falhou após três tentativas (npm: $NPM_ERROR_CODE); registo detalhado: $LOG"
+  BUNDLED_NODE_MODULES="$RUNTIME_LOCK_DIR/openclaude-node-modules.tar.xz"
+  if [ -s "$BUNDLED_NODE_MODULES" ]; then
+    CURRENT_STAGE=installing_openclaude
+    write_status running "$CURRENT_STAGE" "A instalar localmente as dependências OpenClaude/MCP incluídas na atualização."
+    BUNDLE_STAGE="$TMP/openclaude-runtime"
+    mkdir -m 0700 "$BUNDLE_STAGE"
+    python3 - "$BUNDLED_NODE_MODULES" <<'PY' || fail "arquivo local de dependências OpenClaude/MCP inválido"
+import subprocess, sys
+from pathlib import PurePosixPath
+listing = subprocess.run(["tar", "-tJf", sys.argv[1]], check=True, capture_output=True, text=True).stdout.splitlines()
+if not listing or any(PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts
+                      or PurePosixPath(name).parts[0] != "node_modules" for name in listing):
+    raise SystemExit("OPENCLAUDE_RUNTIME_ARCHIVE_PATH_INVALID")
+PY
+    tar --extract --xz --file "$BUNDLED_NODE_MODULES" --directory "$BUNDLE_STAGE" --no-same-owner || fail "não foi possível extrair as dependências OpenClaude/MCP locais"
+    [ -x "$BUNDLE_STAGE/node_modules/.bin/openclaude" ] && \
+      [ -s "$BUNDLE_STAGE/node_modules/@twigpine/openclaude/dist/sdk.mjs" ] || fail "dependências locais OpenClaude/MCP incompletas no pacote"
+    [ ! -L "$APP_DIR/node_modules" ] || fail "diretório node_modules existente é um symlink inseguro"
+    rm -rf -- "$APP_DIR/node_modules"
+    cp -a "$BUNDLE_STAGE/node_modules" "$APP_DIR/node_modules"
+    chown -R solarminer-intelligence:solarminer-intelligence "$APP_DIR/node_modules"
+    log "Dependências OpenClaude/MCP instaladas a partir do pacote local assinado; não foi necessário contactar o registo npm."
+  else
+    log "Pacote sem dependências OpenClaude/MCP incorporadas; a usar npm com tentativas limitadas."
+    if ! NPM_ERROR_CODE=$(PYTHONPATH=/usr/lib/solarminer-gateway python3 -m solarminer_gateway.intelligence_npm_ci \
+      --status "$STATUS_FILE" --log "$LOG" -- \
+      runuser -u solarminer-intelligence -- env \
+        HOME=/var/lib/solarminer-intelligence/home \
+        PATH="$NODE_DIR/bin:/usr/bin:/bin" \
+        NPM_CONFIG_FETCH_RETRIES=2 \
+        NPM_CONFIG_FETCH_RETRY_MINTIMEOUT=1000 \
+        NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=10000 \
+        NPM_CONFIG_FETCH_TIMEOUT=120000 \
+        "$NODE_DIR/bin/npm" ci --prefix "$APP_DIR" --omit=dev --no-audit --no-fund \
+          --fetch-retries=2 --fetch-retry-mintimeout=1000 --fetch-retry-maxtimeout=10000 \
+          --fetch-timeout=120000)
+    then
+      [ -n "$NPM_ERROR_CODE" ] || NPM_ERROR_CODE=unknown
+      fail "npm ci OpenClaude/MCP falhou após três tentativas (npm: $NPM_ERROR_CODE); registo detalhado: $LOG"
+    fi
   fi
   printf '%s\n' "$LOCK_SHA256" > "$APP_DIR/.solarminer-lock-sha256"
   chown root:solarminer-intelligence "$APP_DIR/.solarminer-lock-sha256"
