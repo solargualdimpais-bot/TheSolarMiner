@@ -67,7 +67,7 @@ def _readonly_tree(root: Path) -> None:
 
 
 def run_suite(suite: str) -> dict[str, object]:
-    if suite not in {"intelligence", "gateway-python"}:
+    if suite not in {"intelligence", "gateway-python", "pwa"}:
         return {"status": "error", "reason": "validation_suite_not_allowed"}
     try:
         source_real = SOURCE.resolve(strict=True)
@@ -99,6 +99,12 @@ def run_suite(suite: str) -> dict[str, object]:
                 if suite == "intelligence":
                     test_args = [node, "--test", "tools/solarminer_intelligence_mcp/server.test.mjs",
                                  "tools/solarminer_intelligence_mcp/agent-service.test.mjs"]
+                    environment = ["HOME=/tmp", "TMPDIR=/tmp", "NODE_OPTIONS=--disable-proto=throw"]
+                elif suite == "pwa":
+                    pwa_tests = sorted((snapshot / "web/pwa/tests").glob("*.test.js"))
+                    if not pwa_tests:
+                        return {"status": "error", "reason": "pwa_test_files_missing"}
+                    test_args = [node, "--test", *[str(path.relative_to(snapshot)) for path in pwa_tests]]
                     environment = ["HOME=/tmp", "TMPDIR=/tmp", "NODE_OPTIONS=--disable-proto=throw"]
                 else:
                     test_args = ["/usr/bin/python3", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "tests"]

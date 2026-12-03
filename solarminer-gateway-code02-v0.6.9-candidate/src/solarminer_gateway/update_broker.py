@@ -328,7 +328,7 @@ def handle_request(raw: bytes, runner=subprocess.run) -> dict[str, object]:
             return {"status": "error", "reason": "request_invalid"}
         return {"status": "ok", "configured": _openai_environment_configured()}
     if action == "intelligence_workspace_tests":
-        if set(request) != {"action", "suite"} or request.get("suite") not in {"intelligence", "gateway-python"}:
+        if set(request) != {"action", "suite"} or request.get("suite") not in {"intelligence", "gateway-python", "pwa"}:
             return {"status": "error", "reason": "intelligence_test_request_invalid"}
         try:
             result = runner([INTELLIGENCE_TEST_RUNNER, request["suite"]],

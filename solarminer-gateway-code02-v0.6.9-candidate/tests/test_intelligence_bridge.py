@@ -326,35 +326,14 @@ def test_intelligence_workspace_test_runner_has_a_persistent_hourly_limit(client
     assert called == []
 
 
-def test_intelligence_daily_review_is_append_only_rate_limited_redacted_and_owner_visible(client):
+def test_legacy_daily_intelligence_review_endpoints_are_removed(client):
     owner = _owner(client)
     token = client.post("/api/v1/intelligence/service-tokens", json={"label": "test"},
                         headers=owner).json()["token"]
     service = {"Authorization": f"Bearer {token}"}
-    raw_secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789"
-    report = f"Revisão com evidência; api_key={raw_secret}; falha observada no inversor."
-
-    created = client.post("/api/v1/intelligence/reviews", headers=service,
-                          json={"review_kind": "daily_engine_review", "report_text": report})
-
-    assert created.status_code == 201, created.text
-    duplicate = client.post("/api/v1/intelligence/reviews", headers=service,
-                            json={"review_kind": "daily_engine_review", "report_text": "Outra revisão válida com evidência suficiente."})
-    assert duplicate.status_code == 429
-    owner_view = client.get("/api/v1/intelligence/reviews", headers=owner)
-    assert owner_view.status_code == 200, owner_view.text
-    saved = owner_view.json()["reviews"][0]["report_text"]
-    assert "[REDACTED]" in saved
-    assert raw_secret not in owner_view.text
-    assert owner_view.json()["status"] == "proposal_only"
-    assert client.put(f"/api/v1/intelligence/reviews/{created.json()['review_id']}", headers=owner,
-                      json={"report_text": "alterado"}).status_code == 404
-    with gateway.db() as conn:
-        actions = [tuple(row) for row in conn.execute(
-            "SELECT action,outcome FROM audit WHERE action IN ('intelligence.review.create','intelligence.review.read')")]
-    assert ("intelligence.review.create", "success") in actions
-    assert ("intelligence.review.create", "rate_limited") in actions
-    assert ("intelligence.review.read", "success") in actions
+    assert client.post("/api/v1/intelligence/reviews", headers=service,
+                       json={"review_kind": "daily_engine_review", "report_text": "Relatório legado de cinco minutos."}).status_code == 404
+    assert client.get("/api/v1/intelligence/reviews", headers=owner).status_code == 404
 
 
 def test_intelligence_provider_configuration_is_owner_only_and_never_returns_or_audits_key(client, monkeypatch):
@@ -909,3 +888,77 @@ def test_intelligence_ask_enforces_persistent_hourly_cost_limit(client):
         audit = conn.execute("SELECT outcome,details_json FROM audit WHERE action='intelligence.ask' ORDER BY id DESC LIMIT 1").fetchone()
     assert audit[0] == "rate_limited"
     assert json.loads(audit[1])["limit"] == 30
+
+
+def _insert_selected_analysis_proposal(proposal_id, base_commit):
+    run_id = str(uuid.uuid4())
+    with gateway.db() as conn:
+        conn.execute("INSERT INTO intelligence_analysis_runs(id,topic_id,scheduled_for_utc,created_at,status,title,summary,findings_json,report_text,base_commit,error_code) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                     (run_id, "readings", "2026-01-01T00:05:00+00:00", gateway.utcnow(), "completed",
+                      "Readings", "Finding", "[]", "Report", base_commit, ""))
+        conn.execute("INSERT INTO intelligence_analysis_proposals(id,run_id,topic_id,title,observed,suggestion,base_commit,decision) "
+                     "VALUES(?,?,?,?,?,?,?,'selected')",
+                     (proposal_id, run_id, "readings", "Proposal", "Observed", "Fix", base_commit))
+
+
+def test_intelligence_update_batch_enforces_selection_and_daily_limit(client, monkeypatch):
+    owner = _owner(client)
+    base = "a" * 40
+    proposal_id = str(uuid.uuid4())
+    _insert_selected_analysis_proposal(proposal_id, base)
+    calls = []
+    monkeypatch.setattr(gateway, "_run_intelligence_update_batch",
+                        lambda *args: calls.append(args))
+
+    result = client.post("/api/v1/intelligence/update-batches", headers=owner,
+                         json={"proposal_ids": [proposal_id]})
+
+    assert result.status_code == 202, result.text
+    assert result.json()["status"] == "queued"
+    assert calls == [(result.json()["batch_id"], [proposal_id], base)]
+    duplicate = client.post("/api/v1/intelligence/update-batches", headers=owner,
+                            json={"proposal_ids": [proposal_id]})
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"] == "daily_update_batch_already_used"
+
+
+def test_intelligence_source_update_requires_running_owner_selected_batch(client, monkeypatch):
+    owner = _owner(client)
+    token = client.post("/api/v1/intelligence/service-tokens", headers=owner,
+                        json={"label": "batch worker"}).json()["token"]
+    service = {"Authorization": f"Bearer {token}"}
+    base = "b" * 40
+    proposal_id = str(uuid.uuid4())
+    run_id = str(uuid.uuid4())
+    batch_id = str(uuid.uuid4())
+    with gateway.db() as conn:
+        conn.execute("INSERT INTO intelligence_analysis_runs(id,topic_id,scheduled_for_utc,created_at,status,title,summary,findings_json,report_text,base_commit,error_code) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                     (run_id, "readings", "2026-01-01T00:05:00+00:00", gateway.utcnow(), "completed",
+                      "Readings", "Finding", "[]", "Report", base, ""))
+        conn.execute("INSERT INTO intelligence_analysis_proposals(id,run_id,topic_id,title,observed,suggestion,base_commit,decision) "
+                     "VALUES(?,?,?,?,?,?,?,'selected')",
+                     (proposal_id, run_id, "readings", "Proposal", "Observed", "Fix", base))
+        conn.execute("INSERT INTO intelligence_update_batches(id,utc_day,status,proposal_ids_json,base_commit,created_at) "
+                     "VALUES(?,?,'running',?,?,?)",
+                     (batch_id, "2026-01-01", json.dumps([proposal_id]), base, gateway.utcnow()))
+    captured = []
+    monkeypatch.setattr(gateway.error_reporting, "publish_intelligence_code_update",
+                        lambda **kwargs: captured.append(kwargs) or {
+                            "pull_request_url": "https://github.com/solargualdimpais-bot/TheSolarMiner/pull/42",
+                            "pull_request_number": 42, "branch": "intelligence/update-test",
+                            "commit_sha": "c" * 40, "base_commit": base})
+
+    result = client.post("/api/v1/intelligence/source-updates", headers=service, json={
+        "batch_id": batch_id, "base_commit": base,
+        "changes": [{"path": "solarminer-gateway-code02-v0.6.9-candidate/src/example.py",
+                     "status": "modified", "content": "value = 1\n"}],
+        "proposals": [{"id": proposal_id, "title": "Proposal"}],
+        "test_suites": ["gateway-python", "intelligence", "pwa"],
+    })
+
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "submitted"
+    assert captured[0]["base_commit"] == base
+    assert captured[0]["changes"][0]["path"].startswith("solarminer-gateway-code02-v0.6.9-candidate/")

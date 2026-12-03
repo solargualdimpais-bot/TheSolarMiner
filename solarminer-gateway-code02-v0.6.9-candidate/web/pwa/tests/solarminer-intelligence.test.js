@@ -27,7 +27,7 @@ test('PWA wraps immutable fetch failures instead of mutating read-only error pro
 test('Owner has an Intelligence panel with protected provider setup and read-only scope disclosure', () => {
   assert.match(html, /data-owner-tab="intelligence"/);
   assert.match(html, /data-owner-panel="intelligence"/);
-  for (const tab of ["ollama", "openclaude", "openai", "chat", "reviews"]) {
+  for (const tab of ["ollama", "openclaude", "openai", "analyses", "reviews"]) {
     assert.match(html, new RegExp(`data-intelligence-tab="${tab}"`));
     assert.match(html, new RegExp(`data-intelligence-panel="${tab}"`));
   }
@@ -39,13 +39,12 @@ test('Owner has an Intelligence panel with protected provider setup and read-onl
   assert.match(html, /gateway-intelligence-status-refresh/);
   assert.match(html, /gateway-intelligence-api-key/);
   assert.match(html, /gateway-intelligence-model/);
-  assert.match(html, /gateway-intelligence-question/);
-  assert.match(html, /gateway-intelligence-ask-provider/);
-  assert.match(html, /Por defeito, perguntas e relatórios usam o Ollama local/i);
-  assert.match(html, /OpenAI só é usada quando o Owner a escolhe/i);
+  assert.match(html, /gateway-intelligence-analysis-settings/);
+  assert.match(html, /Aguardando as avaliações/);
+  assert.doesNotMatch(html, /data-intelligence-tab="chat"/);
   assert.match(html, /previsões e histórico do Energy Engine/i);
-  assert.match(html, /Aguardando a primeira revisão diária/i);
   assert.match(html, /gateway-intelligence-reviews-refresh/);
+  assert.match(html, /gateway-intelligence-apply-selected/);
   assert.match(html, /não envia comandos físicos/i);
 });
 
@@ -75,7 +74,12 @@ test('PWA uses authenticated Gateway endpoints for provider setup, revocation an
   assert.match(auth, /O browser não conseguiu estabelecer HTTPS/);
   assert.match(auth, /saveGatewayIntelligenceProvider\(apiKey, model\)/);
   assert.match(auth, /revokeGatewayIntelligenceProvider/);
-  assert.match(auth, /askGatewayIntelligence/);
+  assert.match(auth, /readGatewayIntelligenceAnalysisSettings/);
+  assert.match(auth, /saveGatewayIntelligenceAnalysisSettings/);
+  assert.match(auth, /decideGatewayIntelligenceProposal/);
+  assert.match(auth, /createGatewayIntelligenceUpdateBatch/);
+  assert.match(auth, /readGatewayIntelligenceUpdateBatch/);
+  assert.match(auth, /\/api\/v1\/intelligence\/update-batches/);
   assert.match(auth, /readGatewayIntelligenceReviews/);
   assert.match(app, /refreshGatewayIntelligenceProvider/);
   assert.match(app, /Diagnóstico: \$\{diagnosis\}/);
@@ -99,9 +103,9 @@ test('PWA uses authenticated Gateway endpoints for provider setup, revocation an
   assert.match(app, /OpenClaude ativo, mas ainda não pronto/);
   assert.match(app, /OpenClaude indisponível/);
   assert.match(app, /refreshGatewayIntelligenceReviews/);
+  assert.match(app, /gateway-intelligence-apply-selected[\s\S]*?createGatewayIntelligenceUpdateBatch/);
   assert.match(app, /key\.value = ""/);
-  assert.match(app, /answer\.textContent = result\.answer/);
-  assert.match(app, /confirm\("Esta pergunta e o contexto necessário serão enviados à OpenAI/);
+  assert.match(app, /refreshGatewayIntelligenceAnalysisSettings/);
   assert.match(app, /local\.loaded/);
   assert.match(app, /local\.working/);
   assert.match(app, /local\.runtime === "available"/);

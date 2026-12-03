@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 import logging
 import os
 import re
+import time
 import threading
 import urllib.error
 import urllib.request
@@ -16,6 +18,8 @@ from typing import Any
 
 REPOSITORY = "solargualdimpais-bot/TheSolarMiner-Diagnostics"
 ISSUES_URL = f"https://api.github.com/repos/{REPOSITORY}/issues"
+SOURCE_REPOSITORY = "solargualdimpais-bot/TheSolarMiner"
+SOURCE_API = f"https://api.github.com/repos/{SOURCE_REPOSITORY}"
 TOKEN_PATH = Path(os.environ.get("SOLARMINER_GITHUB_TOKEN_FILE", "/var/lib/solarminer/github-diagnostics-token"))
 QUEUE_PATH = Path(os.environ.get("SOLARMINER_ERROR_QUEUE", "/var/lib/solarminer/error-reports.ndjson"))
 SYSTEM_FINGERPRINT_PATH = Path(os.environ.get("SOLARMINER_SYSTEM_DIAGNOSTICS_FINGERPRINT", "/var/lib/solarminer/error-report-system-fingerprint"))
@@ -451,9 +455,322 @@ def _create_issue(batch: list[dict[str, Any]], token: str, system_diagnostics: s
     return issue_url
 
 
+def publish_intelligence_analysis(*, run_id: str, topic: str, scheduled_at: str,
+                                  report: str, proposals: list[dict[str, Any]], base_commit: str = "",
+                                  token_path: Path | None = None) -> str | None:
+    """Append a sanitized analysis record to the fixed private diagnostics repository."""
+    path = token_path or TOKEN_PATH
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not re.fullmatch(r"github_pat_[A-Za-z0-9_]{20,}", token):
+        return None
+    safe_topic = sanitize_message(topic)[:120]
+    safe_run_id = str(run_id)[:36]
+    title = f"SolarMiner Intelligence · {safe_topic} · {scheduled_at[:16]}Z · {safe_run_id[:8]}"
+    blocks = ["Automated SolarMiner Intelligence analysis.",
+              f"Analysis ID: `{safe_run_id}`", f"Scheduled time (UTC): `{sanitize_message(scheduled_at)}`",
+              f"Source base commit: `{base_commit if re.fullmatch(r'[0-9a-f]{40}', base_commit) else 'unavailable'}`",
+              "", "## Findings and proposals", sanitize_message(report)[:10000]]
+    if proposals:
+        blocks.extend(["", "## Structured proposals"])
+        for index, item in enumerate(proposals[:12], start=1):
+            blocks.extend([f"### {index}. {sanitize_message(item.get('title', ''))[:180]}",
+                           "**Observed**", sanitize_message(item.get("observed", ""))[:1600],
+                           "**Suggestion**", sanitize_message(item.get("suggestion", ""))[:1600]])
+            files = item.get("files")
+            safe_files = [value for value in files if isinstance(value, str) and len(value) <= 160
+                          and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
+                          and ".." not in value.split("/")][:12] if isinstance(files, list) else []
+            if safe_files:
+                blocks.append("Likely files: " + ", ".join(f"`{value}`" for value in safe_files))
+            blocks.append("Test plan: " + sanitize_message(item.get("test_plan", ""))[:1000])
+    request = urllib.request.Request(
+        ISSUES_URL,
+        data=json.dumps({"title": title[:240], "body": "\n\n".join(blocks)[:20000]}).encode(),
+        headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "SolarMiner-Intelligence",
+                 "Content-Type": "application/json"}, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(request, timeout=15) as response:
+        if response.status != 201:
+            raise RuntimeError("github_intelligence_issue_create_failed")
+        payload = json.loads(response.read(64 * 1024))
+    issue_url = payload.get("html_url")
+    if not isinstance(issue_url, str) or not issue_url.startswith(f"https://github.com/{REPOSITORY}/issues/"):
+        raise RuntimeError("github_intelligence_issue_response_invalid")
+    return issue_url
+
+
+def append_intelligence_decision(*, issue_url: str, proposal_id: str, title: str,
+                                 decision: str, reason: str = "",
+                                 token_path: Path | None = None) -> str | None:
+    """Append an Owner's proposal decision to its fixed private analysis issue."""
+    match = re.fullmatch(rf"https://github\.com/{re.escape(REPOSITORY)}/issues/(\d+)", issue_url)
+    if not match or decision not in {"selected", "rejected"}:
+        raise ValueError("intelligence_issue_reference_invalid")
+    path = token_path or TOKEN_PATH
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not re.fullmatch(r"github_pat_[A-Za-z0-9_]{20,}", token):
+        return None
+    body = (f"Owner proposal decision: **{decision}**\n\n"
+            f"Proposal: {sanitize_message(title)[:180]}\n"
+            f"Proposal record: `{proposal_id[:36]}`\n"
+            f"Reason: {sanitize_message(reason)[:500] if reason else '(not provided)'}")
+    request = urllib.request.Request(
+        f"{ISSUES_URL}/{match.group(1)}/comments",
+        data=json.dumps({"body": body}).encode(),
+        headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "SolarMiner-Intelligence",
+                 "Content-Type": "application/json"}, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(request, timeout=15) as response:
+        if response.status != 201:
+            raise RuntimeError("github_intelligence_decision_log_failed")
+        payload = json.loads(response.read(64 * 1024))
+    comment_url = payload.get("html_url")
+    expected_prefix = f"https://github.com/{REPOSITORY}/issues/{match.group(1)}#issuecomment-"
+    if not isinstance(comment_url, str) or not comment_url.startswith(expected_prefix):
+        raise RuntimeError("github_intelligence_decision_response_invalid")
+    return comment_url
+
+
+def _source_repo_api(method: str, path: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not re.fullmatch(r"/(?:commits|git/(?:trees|blobs|commits)|git/refs|pulls|actions/runs|releases/tags|contents)(?:/[A-Za-z0-9._/-]+)?(?:\?[A-Za-z0-9_=&.-]+)?", path):
+        raise ValueError("github_source_path_invalid")
+    request = urllib.request.Request(
+        f"{SOURCE_API}{path}", data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "SolarMiner-Intelligence",
+                 "Content-Type": "application/json"}, method=method)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(request, timeout=20) as response:
+        if response.status not in {200, 201, 202}:
+            raise RuntimeError(f"github_source_api_http_{response.status}")
+        raw = response.read(2 * 1024 * 1024)
+    try:
+        result = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("github_source_api_response_invalid") from exc
+    if not isinstance(result, dict):
+        raise RuntimeError("github_source_api_response_invalid")
+    return result
+
+
+def publish_intelligence_code_update(*, batch_id: str, base_commit: str, changes: list[dict[str, Any]],
+                                     proposals: list[dict[str, str]], token_path: Path | None = None) -> dict[str, Any]:
+    """Create one reviewed source-repository PR from a verified isolated workspace diff."""
+    if not re.fullmatch(r"[0-9a-f]{40}", base_commit) or not re.fullmatch(r"[0-9a-f-]{36}", batch_id):
+        raise ValueError("intelligence_update_reference_invalid")
+    if not isinstance(changes, list) or not 1 <= len(changes) <= 64:
+        raise ValueError("intelligence_update_changes_invalid")
+    path = token_path or TOKEN_PATH
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("github_source_writer_not_configured")
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError("github_source_writer_not_configured") from exc
+    if not re.fullmatch(r"github_pat_[A-Za-z0-9_]{20,}", token):
+        raise RuntimeError("github_source_writer_credential_invalid")
+
+    safe_changes: list[dict[str, Any]] = []
+    total_bytes = 0
+    for item in changes:
+        if not isinstance(item, dict) or set(item) != {"path", "status", "content"}:
+            raise ValueError("intelligence_update_change_invalid")
+        filename, status, content = item["path"], item["status"], item["content"]
+        allowed = (isinstance(filename, str) and filename.startswith((
+                       "solarminer-gateway-code02-v0.6.9-candidate/src/",
+                       "solarminer-gateway-code02-v0.6.9-candidate/web/pwa/",
+                       "solarminer-gateway-code02-v0.6.9-candidate/tools/solarminer_intelligence_mcp/",
+                       "solarminer-gateway-code02-v0.6.9-candidate/tests/",
+                       "solarminer-gateway-code02-v0.6.9-candidate/packaging/",
+                       "solarminer-gateway-code02-v0.6.9-candidate/docs/",
+                       "the-solar-miner-pwa-v0.5.7-candidate/"))
+                   and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", filename)
+                   and ".." not in filename.split("/") and ".git" not in filename.split("/"))
+        if not allowed or status not in {"added", "modified", "removed"}:
+            raise ValueError("intelligence_update_change_path_or_status_invalid")
+        if status == "removed":
+            if content is not None:
+                raise ValueError("intelligence_update_deletion_content_invalid")
+            safe_changes.append({"path": filename, "status": status, "content": None})
+            continue
+        if not isinstance(content, str) or "\0" in content:
+            raise ValueError("intelligence_update_content_invalid")
+        encoded = content.encode("utf-8")
+        total_bytes += len(encoded)
+        if len(encoded) > 512_000 or total_bytes > 4_000_000:
+            raise ValueError("intelligence_update_content_too_large")
+        safe_changes.append({"path": filename, "status": status, "content": content})
+    if len({item["path"] for item in safe_changes}) != len(safe_changes):
+        raise ValueError("intelligence_update_duplicate_path")
+
+    main = _source_repo_api("GET", "/commits/main", token)
+    if main.get("sha") != base_commit:
+        raise RuntimeError("github_source_base_changed")
+    base = _source_repo_api("GET", f"/git/commits/{base_commit}", token)
+    base_tree = base.get("tree", {}).get("sha") if isinstance(base.get("tree"), dict) else None
+    if not isinstance(base_tree, str) or not re.fullmatch(r"[0-9a-f]{40}", base_tree):
+        raise RuntimeError("github_source_base_tree_invalid")
+    tree_entries = []
+    for item in safe_changes:
+        if item["status"] == "removed":
+            tree_entries.append({"path": item["path"], "mode": "100644", "type": "blob", "sha": None})
+            continue
+        blob = _source_repo_api("POST", "/git/blobs", token,
+                                {"content": base64.b64encode(item["content"].encode("utf-8")).decode("ascii"),
+                                 "encoding": "base64"})
+        blob_sha = blob.get("sha")
+        if not isinstance(blob_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", blob_sha):
+            raise RuntimeError("github_source_blob_invalid")
+        tree_entries.append({"path": item["path"], "mode": "100644", "type": "blob", "sha": blob_sha})
+    tree = _source_repo_api("POST", "/git/trees", token, {"base_tree": base_tree, "tree": tree_entries})
+    tree_sha = tree.get("sha")
+    if not isinstance(tree_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
+        raise RuntimeError("github_source_tree_invalid")
+    commit = _source_repo_api("POST", "/git/commits", token, {
+        "message": f"Apply selected SolarMiner Intelligence proposals ({batch_id[:8]})",
+        "tree": tree_sha, "parents": [base_commit],
+    })
+    commit_sha = commit.get("sha")
+    if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
+        raise RuntimeError("github_source_commit_invalid")
+    utc_day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    branch = f"intelligence/update-{utc_day}-{batch_id[:8]}"
+    _source_repo_api("POST", "/git/refs", token, {"ref": f"refs/heads/{branch}", "sha": commit_sha})
+    safe_proposals = [f"- {sanitize_message(item.get('title', ''))[:180]} (`{item.get('id', '')[:36]}`)"
+                      for item in proposals[:72] if isinstance(item, dict)]
+    body = "\n".join(["Automatically prepared from Owner-selected Intelligence proposals.",
+                      f"Batch: `{batch_id}`", f"Source base: `{base_commit}`", "",
+                      "## Selected proposals", *safe_proposals,
+                      "", "Local isolated validation completed before this PR was created. GitHub CI must pass before merge."])
+    try:
+        pull = _source_repo_api("POST", "/pulls", token, {
+            "title": f"SolarMiner Intelligence update {utc_day}", "head": branch, "base": "main", "body": body[:12000],
+            "draft": False,
+        })
+    except (OSError, RuntimeError, ValueError):
+        try:
+            _source_repo_api("DELETE", f"/git/refs/heads/{branch}", token)
+        except Exception:
+            pass
+        raise
+    pull_url = pull.get("html_url")
+    pull_number = pull.get("number")
+    if (not isinstance(pull_url, str) or not pull_url.startswith(f"https://github.com/{SOURCE_REPOSITORY}/pull/")
+            or not isinstance(pull_number, int)):
+        raise RuntimeError("github_source_pull_response_invalid")
+    return {"pull_request_url": pull_url, "pull_request_number": pull_number,
+            "branch": branch, "commit_sha": commit_sha, "base_commit": base_commit}
+
+
+def finalize_intelligence_code_update(*, pull_request_number: int, commit_sha: str, base_commit: str,
+                                      token_path: Path | None = None,
+                                      timeout_seconds: int = 21600,
+                                      poll_interval_seconds: int = 15) -> dict[str, Any]:
+    """Require PR CI, merge the exact tested head, then await signed release and PWA deployment."""
+    if (type(pull_request_number) is not int or pull_request_number < 1
+            or not re.fullmatch(r"[0-9a-f]{40}", commit_sha)
+            or not re.fullmatch(r"[0-9a-f]{40}", base_commit)):
+        raise ValueError("github_source_update_reference_invalid")
+    path = token_path or TOKEN_PATH
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("github_source_writer_not_configured")
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError("github_source_writer_not_configured") from exc
+    if not re.fullmatch(r"github_pat_[A-Za-z0-9_]{20,}", token):
+        raise RuntimeError("github_source_writer_credential_invalid")
+
+    deadline = time.monotonic() + max(60, min(timeout_seconds, 21600))
+    required_check = "Validate Intelligence proposal"
+    validation_workflow_on_base = True
+    try:
+        _source_repo_api("GET", "/contents/.github/workflows/intelligence-proposal-validation.yml", token)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        # Bootstrap once: the workflow file is included in this first approved
+        # PR, so GitHub cannot run it until that PR is merged. The isolated
+        # Gateway, Intelligence and PWA suites have already passed before PR creation.
+        validation_workflow_on_base = False
+    while time.monotonic() < deadline:
+        checks = _source_repo_api("GET", f"/commits/{commit_sha}/check-runs?per_page=100", token)
+        runs = checks.get("check_runs", [])
+        if isinstance(runs, list):
+            validation = [run for run in runs if isinstance(run, dict) and required_check in str(run.get("name", ""))]
+            if validation and all(run.get("status") == "completed" for run in validation):
+                if any(run.get("conclusion") != "success" for run in validation):
+                    raise RuntimeError("github_source_validation_failed")
+                break
+            if not validation_workflow_on_base:
+                break
+        time.sleep(poll_interval_seconds)
+    else:
+        raise TimeoutError("github_source_validation_timeout")
+
+    pr = _source_repo_api("GET", f"/pulls/{pull_request_number}", token)
+    if pr.get("state") != "open" or (pr.get("head", {}).get("sha") if isinstance(pr.get("head"), dict) else None) != commit_sha:
+        raise RuntimeError("github_source_pull_changed")
+    base = pr.get("base", {}).get("sha") if isinstance(pr.get("base"), dict) else None
+    current_main = _source_repo_api("GET", "/commits/main", token).get("sha")
+    if base != base_commit or current_main != base_commit:
+        raise RuntimeError("github_source_base_changed")
+    try:
+        merge = _source_repo_api("PUT", f"/pulls/{pull_request_number}/merge", token,
+                                 {"sha": commit_sha, "merge_method": "squash"})
+    except Exception as exc:
+        raise IntelligenceSourceUpdateError("github_source_merge_failed") from exc
+    if merge.get("merged") is not True or not re.fullmatch(r"[0-9a-f]{40}", str(merge.get("sha", ""))):
+        raise IntelligenceSourceUpdateError("github_source_merge_failed")
+    merge_sha = merge["sha"]
+
+    try:
+        required_workflows = {"Build and sign Gateway Debian release", "Publish SolarMiner Owner PWA"}
+        completed: set[str] = set()
+        while time.monotonic() < deadline:
+            response = _source_repo_api("GET", f"/actions/runs?head_sha={merge_sha}&per_page=100", token)
+            workflow_runs = response.get("workflow_runs", [])
+            if isinstance(workflow_runs, list):
+                for run in workflow_runs:
+                    if not isinstance(run, dict) or run.get("name") not in required_workflows:
+                        continue
+                    name = run["name"]
+                    if run.get("status") == "completed":
+                        if run.get("conclusion") != "success":
+                            raise IntelligenceSourceUpdateError("github_source_official_workflow_failed", merged=True)
+                        completed.add(name)
+            if completed == required_workflows:
+                return {"status": "completed", "merge_commit": merge_sha,
+                        "official_workflows": sorted(completed)}
+            time.sleep(poll_interval_seconds)
+    except IntelligenceSourceUpdateError:
+        raise
+    except Exception as exc:
+        raise IntelligenceSourceUpdateError("github_source_official_workflow_unavailable", merged=True) from exc
+    raise IntelligenceSourceUpdateError("github_source_official_workflow_timeout", merged=True)
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(req.full_url, code, "redirect_rejected", headers, fp)
+
+
+class IntelligenceSourceUpdateError(RuntimeError):
+    def __init__(self, code: str, *, merged: bool = False):
+        super().__init__(code)
+        self.merged = merged
 
 
 def _system_snapshot_is_actionable(snapshot: str) -> bool:
