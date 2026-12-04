@@ -33,7 +33,8 @@ test('MCP lists read-only SolarMiner, diagnostics and private GitHub report tool
     'solarminer_snapshot', 'solarminer_device_readings', 'solarminer_energy_status', 'solarminer_recent_events',
     'solarminer_gateway_diagnostics', 'solarminer_github_diagnostics', 'solarminer_equipment_inventory',
     'solarminer_dps_assessment', 'solarminer_energy_forecast_evaluation', 'solarminer_update_outcomes',
-    'solarminer_device_response_history', 'solarminer_validate_intelligence_workspace',
+    'solarminer_device_response_history', 'solarminer_source_code', 'solarminer_topic_history',
+    'solarminer_validate_intelligence_workspace',
   ]);
 });
 
@@ -45,8 +46,83 @@ test('scheduled MCP sessions expose only their topic tools and reject other topi
     } },
   ], { SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC: 'readings' });
   assert.deepEqual(responses[0].result.tools.map(tool => tool.name),
-    ['solarminer_device_readings', 'solarminer_recent_events']);
+    ['solarminer_source_code', 'solarminer_topic_history']);
   assert.equal(responses[1].error.message, 'tool_not_allowed_for_analysis_topic');
+});
+
+test('scheduled topic history requests the chosen seven-day window and returns source timestamps', async t => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'solarminer-topic-history-'));
+  const tokenFile = path.join(temp, 'service.token');
+  const token = 'c'.repeat(72);
+  const requests = [];
+  const gateway = http.createServer(async (request, response) => {
+    assert.equal(request.headers.authorization, `Bearer ${token}`);
+    requests.push(request.url);
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ gateway: { version: '0.6.303', package_version: '0.6.303' },
+      source_semantics: { marker: 'persistent_data_partition' },
+      history_window: { hours: 168, since: '2026-11-27T00:00:00Z' },
+      energy_engine: { history: { production: [1, 2] }, forecast: { solar_expected: { hourly_values: [3] } } } }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  await writeFile(tokenFile, `SOLARMINER_INTELLIGENCE_TOKEN=${token}\n`, { mode: 0o600 });
+  t.after(async () => { gateway.close(); await rm(temp, { recursive: true, force: true }); });
+  const responses = await run([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+    name: 'solarminer_topic_history', arguments: { history_hours: 168 },
+  } }], { SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC: 'solar_forecast',
+    SOLARMINER_INTELLIGENCE_TOKEN_FILE: tokenFile,
+    SOLARMINER_INTELLIGENCE_URL: `http://127.0.0.1:${gateway.address().port}/api/v1/intelligence` });
+  assert.deepEqual(requests, ['/api/v1/intelligence/snapshot?history_hours=168']);
+  assert.equal(responses[0].result.structuredContent.history_hours, 168);
+  assert.equal(responses[0].result.structuredContent.energy_engine.history.production.length, 2);
+  assert.equal(responses[0].result.structuredContent.history_window.since, '2026-11-27T00:00:00Z');
+});
+
+test('topic history is unavailable in interactive mode and rejects out-of-range windows', async () => {
+  const interactive = await run([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+    name: 'solarminer_topic_history', arguments: { history_hours: 168 },
+  } }]);
+  assert.equal(interactive[0].result.isError, true);
+  assert.equal(interactive[0].result.content[0].text, 'topic_history_requires_scheduled_topic');
+  const scheduled = await run([{ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+    name: 'solarminer_topic_history', arguments: { history_hours: 169 },
+  } }], { SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC: 'readings' });
+  assert.equal(scheduled[0].result.isError, true);
+  assert.equal(scheduled[0].result.content[0].text, 'history_hours_must_be_1_to_168');
+});
+
+test('source reader returns bounded chunks from an allowlisted installed tree', async t => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'solarminer-source-tree-'));
+  const tokenFile = path.join(temp, 'service.token');
+  const sourceRoot = path.join(temp, 'source');
+  const file = path.join(sourceRoot, 'src', 'solarminer_gateway', 'app.py');
+  const token = 'd'.repeat(72);
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(path.dirname(file), { recursive: true }));
+  await writeFile(file, `# installed source\n${'x'.repeat(60_000)}`);
+  await writeFile(tokenFile, `SOLARMINER_INTELLIGENCE_TOKEN=${token}\n`, { mode: 0o600 });
+  const gateway = http.createServer((request, response) => {
+    assert.equal(request.headers.authorization, `Bearer ${token}`);
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end('{"gateway":{"version":"0.6.303","package_version":"0.6.303"}}');
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(async () => { gateway.close(); await rm(temp, { recursive: true, force: true }); });
+  const responses = await run([
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'solarminer_source_code', arguments: {
+      action: 'read', path: 'src/solarminer_gateway/app.py', offset_bytes: 0,
+    } } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'solarminer_source_code', arguments: {
+      action: 'read', path: 'src/solarminer_gateway/app.py', offset_bytes: 48_000,
+    } } },
+  ], { SOLARMINER_GATEWAY_SOURCE_ROOT: sourceRoot, SOLARMINER_INTELLIGENCE_TOKEN_FILE: tokenFile,
+    SOLARMINER_INTELLIGENCE_URL: `http://127.0.0.1:${gateway.address().port}/api/v1/intelligence` });
+  assert.equal(responses[0].result.structuredContent.content.length, 48_000);
+  assert.equal(responses[0].result.structuredContent.truncated, true);
+  assert.equal(responses[0].result.structuredContent.next_offset_bytes, 48_000);
+  assert.equal(responses[1].result.structuredContent.offset_bytes, 48_000);
+  assert.equal(responses[1].result.structuredContent.truncated, false);
 });
 
 test('workspace validation accepts only a fixed suite and delegates execution to the isolated root broker', async t => {

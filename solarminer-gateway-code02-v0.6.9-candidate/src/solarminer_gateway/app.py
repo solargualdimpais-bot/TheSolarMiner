@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.302"
+PACKAGE_VERSION = "0.6.303"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -432,6 +432,8 @@ CREATE INDEX IF NOT EXISTS idx_shelly_command_history_device_time ON shelly_comm
 CREATE INDEX IF NOT EXISTS idx_gateway_device_inventory_mac ON gateway_device_inventory(mac);
 CREATE INDEX IF NOT EXISTS idx_gateway_device_inventory_status ON gateway_device_inventory(confirmation_status, name);
 CREATE INDEX IF NOT EXISTS idx_device_events_device_time ON device_events(device_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_device_events_occurred_at ON device_events(occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_occurred_at ON audit(occurred_at DESC);
 CREATE TABLE IF NOT EXISTS owner_recovery_keys(
  id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL REFERENCES users(id),
  verifier_sha256 TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation >= 1),
@@ -3617,6 +3619,7 @@ def intelligence_snapshot(
     if isinstance(history_hours, bool) or not 1 <= history_hours <= 168:
         raise HTTPException(422, "history_hours_must_be_1_to_168")
     now = time.time()
+    history_cutoff = (datetime.now(timezone.utc) - timedelta(hours=history_hours)).isoformat(timespec="seconds")
     snapshot = _smart_engine_snapshot()
     devices = []
     for key, raw in snapshot.get("devices", {}).items():
@@ -3628,11 +3631,16 @@ def intelligence_snapshot(
     energy = energy_engine_summary(history_hours=history_hours, session=service_session)
     with db() as conn:
         bootstrap = conn.execute("SELECT value FROM system_state WHERE key='bootstrap_state'").fetchone()
-        recent_audit = conn.execute("""SELECT occurred_at,action,outcome,target FROM audit
-          WHERE occurred_at >= ? ORDER BY id DESC LIMIT 50""",
-          ((datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(),)).fetchall()
-        recent_events = conn.execute("""SELECT occurred_at,device_name,event_type,channel_code,
-          old_value_json,new_value_json,source FROM device_events ORDER BY id DESC LIMIT 100""").fetchall()
+        audit_rows = conn.execute("""SELECT occurred_at,action,outcome,target FROM audit
+          WHERE occurred_at >= ? ORDER BY id DESC LIMIT 501""", (history_cutoff,)).fetchall()
+        event_rows = conn.execute("""SELECT occurred_at,device_name,event_type,channel_code,
+          old_value_json,new_value_json,source FROM device_events WHERE occurred_at >= ?
+          ORDER BY id DESC LIMIT 501""", (history_cutoff,)).fetchall()
+        automation_rows = user_automation.history(conn, 200)
+        automation_history = [item for item in automation_rows
+                              if isinstance(item.get("occurred_at"), str) and item["occurred_at"] >= history_cutoff]
+        recent_audit = audit_rows[:500]
+        recent_events = event_rows[:500]
         learning = _intelligence_update_latency_learning(conn, identity, devices)
         inventory = _intelligence_device_inventory(conn)
         update_history = _intelligence_update_history(conn)
@@ -3655,6 +3663,12 @@ def intelligence_snapshot(
                                       "old_value": _intelligence_event_value(row["channel_code"], row["old_value_json"]),
                                       "new_value": _intelligence_event_value(row["channel_code"], row["new_value_json"]),
                                       "source": row["source"]} for row in recent_events],
+            "automation_history": automation_history,
+            "history_window": {"hours": history_hours, "since": history_cutoff,
+                               "event_limit": 500, "audit_limit": 500, "automation_limit": 200,
+                               "events_may_be_truncated": len(event_rows) > 500,
+                               "audit_may_be_truncated": len(audit_rows) > 500,
+                               "automation_may_be_truncated": len(automation_rows) >= 200},
             "device_inventory": {"source": "gateway_device_inventory_cached", "devices": inventory,
                                  "device_count": len(inventory), "active_discovery_performed": False},
             "tuya_dps_knowledge": dps_knowledge,
@@ -4555,6 +4569,7 @@ def intelligence_provider_request_diagnostic(
             allowed_event_fields = {"elapsed_ms", "event", "sdk_type", "sdk_subtype", "provider_endpoint", "http_status",
                                     "latency_ms", "content_type", "text_blocks", "text_chars", "content_block_types",
                                     "tool_uses", "tool_results", "stop_reason", "duration_ms", "duration_api_ms",
+                                    "tool_name", "tool_error",
                                     "error_type", "error_code", "stream_bytes", "stream_chunks", "first_byte_ms",
                                     "reasoning_chars", "provider_done", "timeout_ms"}
             if isinstance(raw_events, list):
@@ -4571,13 +4586,13 @@ def intelligence_provider_request_diagnostic(
                     safe_item: dict[str, Any] = {"event": event_name, "elapsed_ms": elapsed}
                     for key in allowed_event_fields - {"event", "elapsed_ms"}:
                         value = item.get(key)
-                        if key == "provider_done" and isinstance(value, bool):
+                        if key in {"provider_done", "tool_error"} and isinstance(value, bool):
                             safe_item[key] = value
-                        elif key == "provider_done":
+                        elif key in {"provider_done", "tool_error"}:
                             continue
                         elif key == "content_block_types" and isinstance(value, list):
                             safe_item[key] = [block for block in value[:16] if isinstance(block, str) and re.fullmatch(r"[a-z_]{1,32}", block)]
-                        elif key in {"sdk_type", "sdk_subtype", "provider_endpoint", "content_type", "stop_reason", "error_type", "error_code"} and isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./;=+-]{1,96}", value):
+                        elif key in {"sdk_type", "sdk_subtype", "provider_endpoint", "content_type", "stop_reason", "error_type", "error_code", "tool_name"} and isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./;=+-]{1,96}", value):
                             safe_item[key] = value
                         elif key in {"http_status"} and isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
                             safe_item[key] = value

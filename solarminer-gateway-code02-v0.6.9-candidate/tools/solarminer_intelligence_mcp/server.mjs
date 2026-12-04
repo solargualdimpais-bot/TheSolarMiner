@@ -3,12 +3,70 @@
 // authenticated root broker. This process never talks to devices or runs tests.
 import readline from 'node:readline';
 import { constants as fsConstants, openSync, readFileSync, fstatSync, closeSync } from 'node:fs';
+import { readdir, realpath, lstat } from 'node:fs/promises';
+import { resolve, relative, sep, extname } from 'node:path';
 import { compactScheduledToolResult, isToolAllowedForScheduledTopic, toolsForScheduledTopic } from './scheduled-analysis-policy.mjs';
 
 const apiBase = (process.env.SOLARMINER_INTELLIGENCE_URL || 'https://127.0.0.1:8443/api/v1/intelligence').replace(/\/$/, '');
 const tokenFile = process.env.SOLARMINER_INTELLIGENCE_TOKEN_FILE || '/usr/share/solarminer/intelligence-mcp/service.token';
 const protocolVersion = '2024-11-05';
 const scheduledTopicId = process.env.SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC || '';
+const installedSourceRoot = process.env.SOLARMINER_GATEWAY_SOURCE_ROOT || '/opt/solarminer/current/usr/share/solarminer/source';
+const sourceExtensions = new Set(['.py', '.mjs', '.js', '.json', '.toml', '.service']);
+const sourceDirectories = new Set(['src', 'tools', 'packaging']);
+const MAX_SOURCE_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_SOURCE_CHUNK_BYTES = 48_000;
+const MAX_SOURCE_LIST_ITEMS = 500;
+
+async function sourceTree(action, requestedPath = '', offsetBytes = 0) {
+  const root = await realpath(installedSourceRoot);
+  const releaseMatch = root.replaceAll('\\', '/').match(/\/opt\/solarminer\/releases\/([^/]+)\/usr\/share\/solarminer\/source$/);
+  const releaseMetadata = releaseMatch ? { source_release_version: releaseMatch[1] } : {};
+  const cleanPath = String(requestedPath || '').replaceAll('\\', '/');
+  if (cleanPath.startsWith('/') || cleanPath.split('/').some(part => !part || part === '.' || part === '..')) {
+    throw new Error('source_path_invalid');
+  }
+  const target = resolve(root, cleanPath);
+  const rel = relative(root, target);
+  if (rel.startsWith(`..${sep}`) || rel === '..') throw new Error('source_path_outside_gateway');
+  const first = cleanPath.split('/')[0];
+  if (!sourceDirectories.has(first)) throw new Error('source_path_not_allowlisted');
+  const checkNoSymlinks = async filePath => {
+    let cursor = root;
+    for (const part of relative(root, filePath).split(sep).filter(Boolean)) {
+      cursor = resolve(cursor, part);
+      const info = await lstat(cursor);
+      if (info.isSymbolicLink()) throw new Error('source_symlink_denied');
+    }
+  };
+  await checkNoSymlinks(target);
+  if (action === 'read') {
+    if (!sourceExtensions.has(extname(target))) throw new Error('source_file_type_denied');
+    const info = await lstat(target);
+    if (!info.isFile() || info.size > MAX_SOURCE_FILE_BYTES) throw new Error('source_file_size_or_type_denied');
+    if (!Number.isSafeInteger(offsetBytes) || offsetBytes < 0 || offsetBytes > info.size) throw new Error('source_offset_invalid');
+    const file = readFileSync(target);
+    const chunk = file.subarray(offsetBytes, Math.min(info.size, offsetBytes + MAX_SOURCE_CHUNK_BYTES));
+    const nextOffset = offsetBytes + chunk.length;
+    return { ...releaseMetadata, path: cleanPath, bytes: info.size, offset_bytes: offsetBytes, content: chunk.toString('utf8'),
+      truncated: nextOffset < info.size, next_offset_bytes: nextOffset < info.size ? nextOffset : null };
+  }
+  if (action !== 'list') throw new Error('source_action_invalid');
+  const entries = [];
+  async function walk(directory, depth = 0) {
+    if (depth > 8 || entries.length >= MAX_SOURCE_LIST_ITEMS) return;
+    for (const item of await readdir(directory, { withFileTypes: true })) {
+      const full = resolve(directory, item.name);
+      const itemPath = relative(root, full).split(sep).join('/');
+      if (item.isSymbolicLink()) continue;
+      if (item.isDirectory()) await walk(full, depth + 1);
+      else if (item.isFile() && sourceExtensions.has(extname(item.name))) entries.push(itemPath);
+      if (entries.length >= MAX_SOURCE_LIST_ITEMS) break;
+    }
+  }
+  await walk(target);
+  return { ...releaseMetadata, path: cleanPath, files: entries.sort(), truncated: entries.length >= MAX_SOURCE_LIST_ITEMS };
+}
 
 function readServiceToken() {
   let fd;
@@ -39,6 +97,8 @@ const tools = [
   { name: 'solarminer_energy_forecast_evaluation', description: 'Read the existing Energy Engine forecast, production/consumption history, calibration and error metrics for evaluation; never changes the algorithm.', inputSchema: { type: 'object', properties: { history_hours: { type: 'integer', minimum: 1, maximum: 168, default: 168 } } } },
   { name: 'solarminer_update_outcomes', description: 'Read bounded update attempts, activation failures and rollback diagnostics from persisted Gateway records.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'solarminer_device_response_history', description: 'Read cached device state changes and confirmed/unconfirmed command outcomes to compare requested inputs with observed responses.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'solarminer_source_code', description: 'Read-only access to the exact source snapshot shipped with the installed Gateway release. Only list/read files under src, tools or packaging; large files are returned in bounded chunks using offset_bytes. No writes or commands.', inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['list', 'read'] }, path: { type: 'string', maxLength: 240 }, offset_bytes: { type: 'integer', minimum: 0 } }, required: ['action', 'path'], additionalProperties: false } },
+  { name: 'solarminer_topic_history', description: 'Read up to seven days of persisted Gateway history for the scheduled topic. Device events, audit and automation records are queried from the Gateway data database; energy history uses the Energy Engine. Counts are bounded and the response states its coverage.', inputSchema: { type: 'object', properties: { history_hours: { type: 'integer', minimum: 1, maximum: 168, default: 168 } }, additionalProperties: false } },
   { name: 'solarminer_validate_intelligence_workspace', description: 'Run a fixed regression suite in the isolated checkout. Use intelligence for the MCP/agent tests and gateway-python for the complete Gateway Python regression suite. Arbitrary commands and paths are not accepted.', inputSchema: { type: 'object', properties: { suite: { type: 'string', enum: ['intelligence', 'gateway-python'] } }, required: ['suite'], additionalProperties: false } },
 ];
 const exposedTools = toolsForScheduledTopic(scheduledTopicId, tools);
@@ -118,7 +178,46 @@ async function dispatch(message) {
       if (name === 'solarminer_validate_intelligence_workspace') {
         return { jsonrpc: '2.0', id, result: result(await validateIntelligenceWorkspace(args)) };
       }
-      const snapshot = await readGateway(`/snapshot?history_hours=${encodeURIComponent(args.history_hours || 24)}`);
+      if (name === 'solarminer_source_code') {
+        const snapshot = await readGateway('/snapshot?history_hours=1');
+        const source = await sourceTree(args.action, args.path, args.offset_bytes ?? 0);
+        if (source.source_release_version && snapshot.gateway?.package_version &&
+            source.source_release_version !== snapshot.gateway.package_version) throw new Error('source_release_version_mismatch');
+        return { jsonrpc: '2.0', id, result: result({ gateway_version: snapshot.gateway?.version,
+          package_version: snapshot.gateway?.package_version, source_root: 'installed_gateway_release', ...source }, name) };
+      }
+      if (name === 'solarminer_topic_history') {
+        if (!scheduledTopicId || !['readings', 'solar_forecast', 'gateway_communication', 'automations', 'software_quality', 'surplus_management'].includes(scheduledTopicId)) {
+          throw new Error('topic_history_requires_scheduled_topic');
+        }
+        const historyHours = Number.isInteger(args.history_hours) ? args.history_hours : 168;
+        if (historyHours < 1 || historyHours > 168) throw new Error('history_hours_must_be_1_to_168');
+        const snapshot = await readGateway(`/snapshot?history_hours=${encodeURIComponent(historyHours)}`);
+        const includeDiagnostics = ['gateway_communication', 'automations', 'software_quality'].includes(scheduledTopicId);
+        const diagnostics = includeDiagnostics
+          ? await readGateway(`/diagnostics?limit=200`).catch(error => ({ state: 'unavailable', reason: String(error?.message || 'diagnostics_unavailable').slice(0, 120) }))
+          : null;
+        const topicData = scheduledTopicId === 'readings'
+          ? { device_engine: snapshot.device_engine, recent_device_events: snapshot.recent_device_events,
+              history_window: snapshot.history_window }
+          : scheduledTopicId === 'solar_forecast' || scheduledTopicId === 'surplus_management'
+            ? { energy_engine: snapshot.energy_engine }
+            : scheduledTopicId === 'gateway_communication'
+              ? { device_engine: snapshot.device_engine, recent_device_events: snapshot.recent_device_events, diagnostics }
+              : scheduledTopicId === 'automations'
+              ? { recent_device_events: snapshot.recent_device_events, automation_history: snapshot.automation_history,
+                  history_window: snapshot.history_window, diagnostics }
+                : { diagnostics, update_history: snapshot.update_history, recent_audit: snapshot.recent_audit,
+                    history_window: snapshot.history_window };
+        return { jsonrpc: '2.0', id, result: result({ topic_id: scheduledTopicId,
+          history_hours: historyHours, gateway_version: snapshot.gateway?.version,
+          package_version: snapshot.gateway?.package_version, collected_at: new Date().toISOString(),
+          source_semantics: snapshot.source_semantics, history_window: snapshot.history_window,
+          ...topicData }, name) };
+      }
+      const defaultHistoryHours = name === 'solarminer_energy_forecast_evaluation' ? 168 : 24;
+      const historyHours = Number.isInteger(args.history_hours) ? args.history_hours : defaultHistoryHours;
+      const snapshot = await readGateway(`/snapshot?history_hours=${encodeURIComponent(historyHours)}`);
       if (name === 'solarminer_device_readings') return { jsonrpc: '2.0', id, result: result(snapshot.device_engine, name) };
       if (name === 'solarminer_energy_status') return { jsonrpc: '2.0', id, result: result(snapshot.energy_engine, name) };
       if (name === 'solarminer_recent_events') return { jsonrpc: '2.0', id, result: result({ audit: snapshot.recent_audit, device_events: snapshot.recent_device_events }, name) };

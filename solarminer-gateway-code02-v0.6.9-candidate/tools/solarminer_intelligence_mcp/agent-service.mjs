@@ -30,6 +30,8 @@ const allowedTools = new Set([
   'mcp__solarminer__solarminer_energy_forecast_evaluation',
   'mcp__solarminer__solarminer_update_outcomes',
   'mcp__solarminer__solarminer_device_response_history',
+  'mcp__solarminer__solarminer_source_code',
+  'mcp__solarminer__solarminer_topic_history',
 ]);
 const developmentValidationTool = 'mcp__solarminer__solarminer_validate_intelligence_workspace';
 const developmentFileTools = new Set(['Read', 'Edit', 'Write', 'Glob', 'Grep']);
@@ -49,9 +51,9 @@ function appendRequestDiagnosticEvent(requestId, event, details = {}) {
     if (!['sdk_type', 'sdk_subtype', 'provider_endpoint', 'http_status', 'latency_ms', 'content_type',
       'text_blocks', 'text_chars', 'content_block_types', 'tool_uses', 'tool_results', 'stop_reason',
       'duration_ms', 'duration_api_ms', 'error_type', 'error_code', 'stream_bytes', 'stream_chunks',
-      'first_byte_ms', 'reasoning_chars', 'provider_done', 'timeout_ms', 'content_preview'].includes(key)) continue;
+      'first_byte_ms', 'reasoning_chars', 'provider_done', 'timeout_ms', 'content_preview', 'tool_name', 'tool_error'].includes(key)) continue;
     if (key === 'content_preview' && typeof value === 'string' && TRACE_CONTENT_PREVIEWS) safeDetails[key] = sanitizeSdkError(value).message.replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 240);
-    else if (key === 'provider_done' && typeof value === 'boolean') safeDetails[key] = value;
+    else if (['provider_done', 'tool_error'].includes(key) && typeof value === 'boolean') safeDetails[key] = value;
     else if (typeof value === 'string') safeDetails[key] = value.replace(/[^a-zA-Z0-9_./;=+-]/g, '').slice(0, 96);
     else if (Number.isFinite(value)) safeDetails[key] = Math.max(0, Math.min(key === 'stream_bytes' ? 1000000000 : key === 'stream_chunks' ? 1000000 : 3600000, Math.floor(value)));
     else if (Array.isArray(value)) safeDetails[key] = value.filter(item => typeof item === 'string' && /^[a-z_]{1,32}$/.test(item)).slice(0, 16);
@@ -628,7 +630,7 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
         systemPrompt: repairMode
           ? 'You are reformatting one supplied SolarMiner report. Do not use tools, add evidence, infer facts, or refer to prior sessions. Return only the supplied information in the required JSON structure. If a finding is incomplete, omit it; if no complete findings remain, return an empty findings array and explain that in the summary.'
           : scheduledTopicId
-          ? `You are SolarMiner Intelligence performing the scheduled read-only evaluation for topic ${scheduledTopicId}. Use only the topic-specific read-only MCP tools exposed to you. Read the minimum relevant evidence, call each necessary source no more than once, and do not request unrelated datasets or repeat a query. Preserve source, timestamp, freshness, and unavailable/truncated markers. Never infer missing facts. Produce a concise valid JSON report with at most three concrete findings; each finding must cite evidence and may propose a code change, but must never execute changes or control devices. If evidence is insufficient, return zero findings and state why in the summary.`
+          ? `You are SolarMiner Intelligence performing the scheduled read-only evaluation for topic ${scheduledTopicId}. Use only the topic-specific read-only MCP tools exposed to you. First obtain the Gateway version from a data tool, then use solarminer_source_code to list and read the smallest relevant source files from the exact installed Gateway release; never assume a different checkout or branch is running. Large source files are returned in bounded chunks: follow next_offset_bytes only when more code is needed to understand the relevant path. Read the minimum relevant evidence, do not request unrelated datasets or repeat queries, and respect history window and truncation markers. Preserve source, timestamp, freshness, version, and unavailable/truncated markers. Never infer missing facts. Produce a concise valid JSON report with at most three concrete findings; each finding must cite evidence and may propose a code change, but must never execute changes or control devices. If evidence is insufficient, return zero findings and state why in the summary.`
           : development
           ? 'You are SolarMiner Intelligence in an isolated source-development session. Use the read-only SolarMiner MCP tools to verify the reported problem, then make a focused code change in this checkout only when evidence supports it. Add new regression tests when useful, but do not edit existing test files, release workflows, Git metadata, signing material, or claim tests were run. After a source change, invoke solarminer_validate_intelligence_workspace with gateway-python for Gateway Python changes, intelligence for MCP/agent changes, or both when appropriate, and report the exact results. You have no shell or publication tools. Do not access or modify the live installation, database, settings, services, or devices. Report evidence, exact changed files, and validation still required. Essential energy and protection behavior must remain local and independent of the cloud model.'
           : 'You are SolarMiner Intelligence. Use only the read-only SolarMiner MCP tools. Never claim live device data when a tool marks it cached or unavailable. Compare all Gateway-reported equipment, energy-engine readings, production/consumption forecasts and history. Evaluate forecast error, bias, confidence and calibration using the Energy Engine evidence. Analyze update failures/rollbacks from persisted diagnostics. Compare device commands with later observed state, clearly distinguishing confirmed, unconfirmed and unavailable responses. Assess DPS mappings using exact product identity and source confidence; label unknowns and conflicts, never guess a physical meaning or unit. MAC/IP discovery is limited to cached inventory; do not scan the LAN. You may formulate concrete, testable software-change proposals for any engine, with evidence and regression tests, but never execute a device command, change active settings, edit production code, bypass tests/signatures/recovery, or claim a proposed algorithm is validated. Essential energy and protection behavior must remain local and independent of the cloud model.',
@@ -694,10 +696,24 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
           errorMessage: summaries.join(' | ') });
       }
       const blocks = Array.isArray(message?.message?.content) ? message.message.content : [];
+      const toolNamesByUseId = requestDiagnostics.get(diagnosticId)?.toolNamesByUseId || new Map();
+      for (const block of blocks) {
+        if (block?.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
+          toolNamesByUseId.set(block.id, block.name.slice(0, 96));
+        }
+      }
+      const diagnosticEntry = requestDiagnostics.get(diagnosticId);
+      if (diagnosticEntry) diagnosticEntry.toolNamesByUseId = toolNamesByUseId;
       const toolUses = blocks.filter(item => item?.type === 'tool_use').length;
       const toolResultBlocks = blocks.filter(item => item?.type === 'tool_result');
       const toolResults = toolResultBlocks.length;
       const toolFailures = toolResultBlocks.filter(item => item.is_error === true).length;
+      for (const failedResult of toolResultBlocks.filter(item => item.is_error === true)) {
+        const toolName = typeof failedResult.tool_use_id === 'string' ? toolNamesByUseId.get(failedResult.tool_use_id) : null;
+        appendRequestDiagnosticEvent(diagnosticId, 'mcp_tool_failed', {
+          ...(toolName ? { tool_name: toolName } : {}), tool_error: true,
+        });
+      }
       const textBlocks = blocks.filter(item => item?.type === 'text' && typeof item.text === 'string');
       const contentPreview = textBlocks.map(item => item.text).join(' ').slice(0, 240);
       const entry = typeof diagnosticId === 'string' ? requestDiagnostics.get(diagnosticId) : null;

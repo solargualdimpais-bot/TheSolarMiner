@@ -197,11 +197,19 @@ def test_scheduled_analysis_context_policy_is_installed_with_the_mcp_server():
     assert '"$VERIFY_ROOT/usr/share/solarminer/intelligence-mcp/scheduled-analysis-policy.mjs"' in workflow
 
 
+def test_read_only_source_snapshot_is_shipped_at_the_path_used_by_intelligence():
+    root = Path(__file__).parents[1]
+    build = (root / "packaging" / "build-deb.sh").read_text(encoding="utf-8")
+    server = (root / "tools" / "solarminer_intelligence_mcp" / "server.mjs").read_text(encoding="utf-8")
+    assert 'cp -R "$ROOT/src" "$ROOT/tools/solarminer_intelligence_mcp" "$ROOT/packaging" "$STAGE/usr/share/solarminer/source/"' in build
+    assert "'/opt/solarminer/current/usr/share/solarminer/source'" in server
+
+
 def test_gateway_release_version_is_consistent_across_package_entrypoints():
     root = Path(__file__).parents[1]
-    assert "Version: 0.6.302" in (root / "packaging" / "control").read_text(encoding="utf-8")
-    assert 'PACKAGE_VERSION = "0.6.302"' in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
-    assert "TARGET_VERSION=0.6.302" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
+    assert "Version: 0.6.303" in (root / "packaging" / "control").read_text(encoding="utf-8")
+    assert 'PACKAGE_VERSION = "0.6.303"' in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
+    assert "TARGET_VERSION=0.6.303" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
 
 
 def test_debian_package_builder_sets_installed_size_and_release_verifies_it():
