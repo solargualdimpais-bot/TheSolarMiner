@@ -198,6 +198,8 @@ def test_scan_reports_one_mac_observed_on_multiple_ips(monkeypatch):
     assert [host["ip"] for host in report["hosts"]] == ["192.168.10.3", "192.168.10.4"]
     assert all(host["mac"] == "AA:BB:CC:DD:EE:33" for host in report["hosts"])
     assert all(host["mac_ip_conflict"] and host["mac_ip_shared"] for host in report["hosts"])
+    assert all(host["mac_identity_state"] == "router_or_intermediary_candidate" for host in report["hosts"])
+    assert all(host["mac_identity_source"] == "active_arp" for host in report["hosts"])
     assert all(host["ip_candidates"] == ["192.168.10.3", "192.168.10.4"] for host in report["hosts"])
 
 
