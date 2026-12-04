@@ -1,12 +1,12 @@
 // Keep scheduled analysis inputs relevant to one theme and within the configured
 // Ollama context. Interactive Intelligence requests retain the full read-only toolset.
 const TOPIC_TOOLS = Object.freeze({
-  readings: ['solarminer_device_readings', 'solarminer_recent_events'],
-  solar_forecast: ['solarminer_energy_forecast_evaluation'],
-  gateway_communication: ['solarminer_device_readings', 'solarminer_gateway_diagnostics'],
-  automations: ['solarminer_device_response_history', 'solarminer_gateway_diagnostics'],
-  software_quality: ['solarminer_gateway_diagnostics', 'solarminer_github_diagnostics', 'solarminer_update_outcomes'],
-  surplus_management: ['solarminer_energy_forecast_evaluation'],
+  readings: ['solarminer_topic_history', 'solarminer_source_code'],
+  solar_forecast: ['solarminer_topic_history', 'solarminer_source_code'],
+  gateway_communication: ['solarminer_topic_history', 'solarminer_source_code'],
+  automations: ['solarminer_topic_history', 'solarminer_source_code'],
+  software_quality: ['solarminer_topic_history', 'solarminer_source_code'],
+  surplus_management: ['solarminer_topic_history', 'solarminer_source_code'],
 });
 
 export function toolsForScheduledTopic(topicId, availableTools) {
@@ -67,8 +67,44 @@ function compactEnergySummary(value) {
   };
 }
 
+function compactAutomationHistory(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 100).map(item => ({
+    id: item?.id, rule_id: item?.rule_id, rule_name: item?.rule_name,
+    outcome: item?.outcome, reason: typeof item?.reason === 'string' ? item.reason.slice(0, 240) : '',
+    occurred_at: item?.occurred_at,
+    details: item?.details && typeof item.details === 'object' ? {
+      action_count: Number.isInteger(item.details.action_count) ? item.details.action_count : undefined,
+      error_type: typeof item.details.error_type === 'string' ? item.details.error_type.slice(0, 80) : undefined,
+      actions: Array.isArray(item.details.actions) ? item.details.actions.slice(0, 12).map(action => ({
+        target_type: action?.target_type, operation: action?.operation,
+        command_confirmed: action?.command_confirmed, state_confirmed: action?.state_confirmed,
+        error_type: typeof action?.error_type === 'string' ? action.error_type.slice(0, 80) : undefined,
+      })) : undefined,
+    } : {},
+  }));
+}
+
 export function compactScheduledToolResult(topicId, toolName, value) {
   if (!topicId) return value;
+  if (toolName === 'solarminer_topic_history' && value && typeof value === 'object') {
+    const audit = Array.isArray(value.recent_audit) ? value.recent_audit : [];
+    const events = Array.isArray(value.recent_device_events) ? value.recent_device_events : [];
+    return {
+      ...value,
+      ...(value.device_engine ? { device_engine: compactScheduledToolResult(topicId, 'solarminer_device_readings', value.device_engine) } : {}),
+      ...(value.energy_engine ? { energy_engine: compactEnergySummary(value.energy_engine) } : {}),
+      recent_audit: audit.slice(0, 100),
+      recent_device_events: events.slice(0, 100),
+      automation_history: compactAutomationHistory(value.automation_history),
+      ...(value.diagnostics ? { diagnostics: compactScheduledToolResult(topicId, 'solarminer_gateway_diagnostics', value.diagnostics) } : {}),
+      analysis_input_compaction: {
+        audit_limit: 100, event_limit: 100, automation_limit: 100,
+        audit_was_truncated: audit.length > 100, events_were_truncated: events.length > 100,
+        automation_was_truncated: (value.automation_history?.length || 0) > 100,
+      },
+    };
+  }
   if (toolName === 'solarminer_gateway_diagnostics' && value && typeof value === 'object') {
     const journal = typeof value.allowlisted_service_journal === 'string' ? value.allowlisted_service_journal : '';
     const errors = Array.isArray(value.application_errors) ? value.application_errors : [];

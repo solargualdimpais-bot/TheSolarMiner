@@ -905,8 +905,20 @@ def scan_attached_networks(include_nmap: bool = False) -> dict[str, Any]:
         dhcp_mac = dhcp.get("mac")
         nmap_mac = nmap_hosts.get(ip, {}).get("mac")
         arp_mac = active_arp_macs.get(ip)
+        # A MAC seen on several responsive IPs may be a proxy/extender MAC.
+        # Keep the observation, but do not present it as a confirmed client
+        # identity unless DHCP independently reports a client MAC for this IP.
+        mac_identity_state = (
+            "router_or_intermediary_candidate" if mac and not dhcp_mac and
+            len([candidate_ip for candidate_ip in responding
+                 if mac_by_ip.get(candidate_ip) == mac]) > 1
+            else "physical_mac_confirmed" if dhcp_mac or mac
+            else "mac_unknown"
+        )
         hosts.append({"ip": ip, "mac": mac or dhcp_mac, "client_mac": dhcp_mac,
                       "arp_mac": arp_mac, "nmap_mac": nmap_mac,
+                      "mac_identity_state": mac_identity_state,
+                      "mac_identity_source": ("dhcp_client" if dhcp_mac else mac_source if mac else None),
                       "nmap_vendor": nmap_hosts.get(ip, {}).get("manufacturer"),
                       "mac_source": mac_source or ("dhcp_client_id" if dhcp.get("mac") else None),
                       "dhcp_mac": dhcp.get("mac"), "dhcp_message_type": dhcp.get("message_type"),

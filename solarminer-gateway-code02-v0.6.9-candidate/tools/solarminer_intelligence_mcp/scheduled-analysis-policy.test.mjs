@@ -3,16 +3,17 @@ import { test } from 'node:test';
 import { compactScheduledToolResult, isToolAllowedForScheduledTopic, toolsForScheduledTopic } from './scheduled-analysis-policy.mjs';
 
 const available = ['solarminer_device_readings', 'solarminer_recent_events', 'solarminer_energy_forecast_evaluation',
-  'solarminer_gateway_diagnostics', 'solarminer_github_diagnostics', 'solarminer_update_outcomes']
+  'solarminer_gateway_diagnostics', 'solarminer_github_diagnostics', 'solarminer_update_outcomes',
+  'solarminer_topic_history', 'solarminer_source_code']
   .map(name => ({ name }));
 
 test('scheduled analyses expose only the read-only sources relevant to their topic', () => {
   assert.deepEqual(toolsForScheduledTopic('readings', available).map(item => item.name),
-    ['solarminer_device_readings', 'solarminer_recent_events']);
+    ['solarminer_topic_history', 'solarminer_source_code']);
   assert.deepEqual(toolsForScheduledTopic('solar_forecast', available).map(item => item.name),
-    ['solarminer_energy_forecast_evaluation']);
+    ['solarminer_topic_history', 'solarminer_source_code']);
   assert.deepEqual(toolsForScheduledTopic('software_quality', available).map(item => item.name),
-    ['solarminer_gateway_diagnostics', 'solarminer_github_diagnostics', 'solarminer_update_outcomes']);
+    ['solarminer_topic_history', 'solarminer_source_code']);
   assert.deepEqual(toolsForScheduledTopic('unknown', available), []);
   assert.equal(isToolAllowedForScheduledTopic('readings', 'solarminer_gateway_diagnostics'), false);
   assert.equal(isToolAllowedForScheduledTopic('', 'solarminer_gateway_diagnostics'), true);
@@ -57,4 +58,23 @@ test('interactive analysis inputs are unchanged', () => {
   const value = { allowlisted_service_journal: 'x'.repeat(24000) };
   assert.equal(compactScheduledToolResult('', 'solarminer_gateway_diagnostics', value), value);
   assert.equal(toolsForScheduledTopic('', available), available);
+});
+
+test('topic history compacts every included source and marks omitted records', () => {
+  const compact = compactScheduledToolResult('gateway_communication', 'solarminer_topic_history', {
+    recent_audit: Array.from({ length: 130 }, (_, index) => ({ index })),
+    recent_device_events: Array.from({ length: 140 }, (_, index) => ({ index })),
+    automation_history: Array.from({ length: 110 }, (_, index) => ({ id: index, details: { secret: 'must not escape' } })),
+    device_engine: { devices: Array.from({ length: 60 }, (_, index) => ({ id: index })) },
+    diagnostics: { application_errors: Array.from({ length: 25 }, (_, index) => ({ index })),
+      allowlisted_service_journal: 'x'.repeat(7000) },
+  });
+  assert.equal(compact.recent_audit.length, 100);
+  assert.equal(compact.recent_device_events.length, 100);
+  assert.equal(compact.automation_history.length, 100);
+  assert.equal(compact.device_engine.devices.length, 48);
+  assert.equal(compact.diagnostics.application_errors.length, 20);
+  assert.equal(compact.analysis_input_compaction.audit_was_truncated, true);
+  assert.equal(compact.analysis_input_compaction.automation_was_truncated, true);
+  assert.equal(JSON.stringify(compact).includes('must not escape'), false);
 });

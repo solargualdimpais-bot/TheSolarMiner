@@ -23,10 +23,10 @@ export async function* query({ prompt, options }) {
     mcpEnv: options.mcpServers.solarminer.env,
     mainKey: Boolean(process.env.OPENAI_API_KEY),
   }) + '\\n');
-  yield { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'mcp__solarminer__solarminer_snapshot' }] } };
+  yield { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'snapshot-read', name: 'mcp__solarminer__solarminer_snapshot' }] } };
   yield { type: 'user', message: { content: [
-    { type: 'tool_result', content: 'snapshot' },
-    { type: 'tool_result', content: 'unavailable', is_error: true },
+    { type: 'tool_result', tool_use_id: 'snapshot-read', content: 'snapshot' },
+    { type: 'tool_result', tool_use_id: 'snapshot-read', content: 'unavailable', is_error: true },
   ] } };
   yield { type: 'assistant', message: { content: [{ type: 'text', text: 'Análise baseada na ponte SolarMiner.' }] } };
   yield { type: 'result', subtype: 'error_during_execution', errors: ['mock SDK exception token=hiddenMockToken'] };
@@ -190,6 +190,8 @@ test('resident agent authenticates requests, persists sessions and only allows t
   assert.equal(trace.mcp_tool_calls, 1);
   assert.equal(trace.mcp_tool_results, 2);
   assert.equal(trace.mcp_tool_failures, 1);
+  assert.ok(trace.events.some(event => event.event === 'mcp_tool_failed' &&
+    event.tool_name === 'mcp__solarminer__solarminer_snapshot' && event.tool_error === true));
   assert.equal(trace.sdk_messages, 4);
   assert.equal(trace.sdk_assistant_messages, 2);
   assert.equal(trace.sdk_assistant_text_blocks, 1);

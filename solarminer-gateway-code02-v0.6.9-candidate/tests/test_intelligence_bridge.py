@@ -2,6 +2,7 @@ import json
 import stat
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -222,6 +223,8 @@ def test_intelligence_snapshot_exposes_redacted_inventory_update_events_and_dps_
             {"dps_id": 7, "semantic_code": "power", "display_name": "Power", "unit": "W",
              "confidence": "COMMUNITY_REFERENCE", "raw_value": "must-not-leak"}]},
     }]}})
+    recent_stamp = gateway.utcnow()
+    stale_stamp = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat(timespec="seconds")
     with gateway.db() as conn:
         conn.execute("""INSERT INTO gateway_device_inventory
             (device_key,source_provider,source_device_id,name,device_type,mac,last_ip,manufacturer,model,product_id,
@@ -232,12 +235,16 @@ def test_intelligence_snapshot_exposes_redacted_inventory_update_events_and_dps_
         conn.execute("""INSERT INTO device_events
             (occurred_at,device_id,device_name,event_type,channel_code,old_value_json,new_value_json,source)
             VALUES(?,?,?,?,?,?,?,?)""",
-            ("now", "tuya-device-1", "Meter", "command_confirmed", "switch_1", "false", "true", "TUYA_LAN"))
+            (recent_stamp, "tuya-device-1", "Meter", "command_confirmed", "switch_1", "false", "true", "TUYA_LAN"))
         conn.execute("""INSERT INTO device_events
             (occurred_at,device_id,device_name,event_type,channel_code,old_value_json,new_value_json,source)
             VALUES(?,?,?,?,?,?,?,?)""",
-            ("now", "tuya-device-1", "Meter", "status_change", "wifi_password", None,
+            (recent_stamp, "tuya-device-1", "Meter", "status_change", "wifi_password", None,
              json.dumps("secret-value"), "TUYA_LAN"))
+        conn.execute("""INSERT INTO device_events
+            (occurred_at,device_id,device_name,event_type,channel_code,old_value_json,new_value_json,source)
+            VALUES(?,?,?,?,?,?,?,?)""",
+            (stale_stamp, "tuya-device-1", "Meter", "old_event", "switch_1", "false", "true", "TUYA_LAN"))
         conn.execute("INSERT INTO update_operations(id,state,installed_version,target_version,created_at,updated_at,details_json) "
                       "VALUES(?,?,?,?,?,?,?)", ("test-update", "FAILED", "0.6.243", "0.6.9", 1, 2,
                       json.dumps({"reason": "command_timeout", "command": "systemctl restart solarminer-gateway",
@@ -254,8 +261,50 @@ def test_intelligence_snapshot_exposes_redacted_inventory_update_events_and_dps_
     assert "raw_value" not in body["tuya_dps_knowledge"]["devices"][0]["dps"][0]
     assert body["recent_device_events"][0]["new_value"] is None
     assert body["recent_device_events"][1]["new_value"] is True
+    assert body["history_window"]["hours"] == 24
+    assert len(body["recent_device_events"]) == 2
     assert body["update_history"]["records"][0]["diagnostic"]["command"] == "systemctl restart solarminer-gateway"
     assert "api_key" not in response.text and "must-not-leak" not in response.text and "secret-value" not in response.text
+
+
+def test_intelligence_snapshot_returns_seven_days_of_persisted_topic_history(client, monkeypatch):
+    token = client.post("/api/v1/intelligence/service-tokens", json={"label": "history-test"},
+                        headers=_owner(client)).json()["token"]
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(days=6)).isoformat(timespec="seconds")
+    stale = (now - timedelta(days=8)).isoformat(timespec="seconds")
+    monkeypatch.setattr(gateway, "_smart_engine_snapshot", lambda: {"devices": {}})
+    monkeypatch.setattr(gateway, "energy_engine_summary", lambda **kwargs: {
+        "history_window_hours": kwargs["history_hours"], "history": {"production": [1, 2, 3]}})
+    with gateway.db() as conn:
+        gateway.user_automation.ensure_schema(conn)
+        conn.execute("INSERT INTO device_events(occurred_at,device_id,device_name,event_type,channel_code,source) VALUES(?,?,?,?,?,?)",
+                     (recent, "plug-1", "Plug", "state_change", "switch", "TUYA_LAN"))
+        conn.execute("INSERT INTO device_events(occurred_at,device_id,device_name,event_type,channel_code,source) VALUES(?,?,?,?,?,?)",
+                     (stale, "plug-1", "Plug", "old_state_change", "switch", "TUYA_LAN"))
+        conn.execute("INSERT INTO audit(occurred_at,action,target,outcome,details_json) VALUES(?,?,?,?,?)",
+                     (recent, "device.command", "plug-1", "success", "{}"))
+        conn.execute("INSERT INTO audit(occurred_at,action,target,outcome,details_json) VALUES(?,?,?,?,?)",
+                     (stale, "old.command", "plug-1", "success", "{}"))
+        conn.execute("INSERT INTO user_automation_runs(rule_id,rule_name,outcome,reason,details_json,occurred_at) VALUES(?,?,?,?,?,?)",
+                     ("rule-1", "Schedule", "confirmed", "done", "{}", recent))
+        conn.execute("INSERT INTO user_automation_runs(rule_id,rule_name,outcome,reason,details_json,occurred_at) VALUES(?,?,?,?,?,?)",
+                     ("rule-1", "Schedule", "confirmed", "old", "{}", stale))
+
+    response = client.get("/api/v1/intelligence/snapshot?history_hours=168",
+                          headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["history_window"]["hours"] == 168
+    assert len(body["recent_device_events"]) == 1
+    assert body["recent_device_events"][0]["event_type"] == "state_change"
+    topic_audit = [entry for entry in body["recent_audit"]
+                   if entry["action"] in {"device.command", "old.command"}]
+    assert [entry["action"] for entry in topic_audit] == ["device.command"]
+    assert len(body["automation_history"]) == 1
+    assert body["automation_history"][0]["reason"] == "done"
+    assert body["energy_engine"]["history_window_hours"] == 168
 
 
 def test_intelligence_builds_incremental_latency_baseline_from_distinct_persisted_engine_samples(client, monkeypatch):
@@ -887,7 +936,9 @@ def test_intelligence_ask_forwards_only_authenticated_local_request_and_audits_m
                     "sdk_event_types": {"assistant": 1, "result": 1, "unknown_private_type": 100},
                     "events": [{"elapsed_ms": 20, "event": "provider_stream_end", "stream_bytes": 456,
                                 "stream_chunks": 3, "reasoning_chars": 40, "text_chars": 29,
-                                "stop_reason": "stop", "provider_done": True}],
+                                "stop_reason": "stop", "provider_done": True},
+                               {"elapsed_ms": 21, "event": "mcp_tool_failed",
+                                "tool_name": "mcp__solarminer__solarminer_snapshot", "tool_error": True}],
                 }).encode())
             return SimpleNamespace(status=200, read=lambda _limit: b'{"answer":"Leitura local concluida."}')
 
@@ -930,6 +981,10 @@ def test_intelligence_ask_forwards_only_authenticated_local_request_and_audits_m
     assert diagnostic.json()["agent_trace"]["timeout_ms"] == 300000
     assert diagnostic.json()["agent_trace"]["sdk_event_types"] == {"assistant": 1, "result": 1}
     assert diagnostic.json()["agent_trace"]["events"][0]["event"] == "provider_stream_end"
+    assert diagnostic.json()["agent_trace"]["events"][1] == {
+        "event": "mcp_tool_failed", "elapsed_ms": 21,
+        "tool_name": "mcp__solarminer__solarminer_snapshot", "tool_error": True,
+    }
     assert observed["method"] == "GET"
     assert observed["headers"]["Authorization"] == "Bearer local-client-token-123456789012345678901234567890"
     assert diagnostic.json()["agent_trace"]["credential_status"] == "accepted"
