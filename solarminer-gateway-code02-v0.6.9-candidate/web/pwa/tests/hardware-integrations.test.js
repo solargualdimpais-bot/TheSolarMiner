@@ -240,6 +240,8 @@ test("Tuya editor can resolve a missing local IP by unique MAC before LAN testin
   assert.match(app, /requestedIp&&requestedMac\?"A guardar IP e MAC já indicados/);
   assert.match(app, /if\(!schemaInfo\.queried\)[\s\S]*?runGatewayTuyaLanDiagnostics\(1,device\.device_id\)/);
   assert.match(app, /mais de uma correspondência possível/);
+  assert.match(app, /if\(requestedMac&&!requestedIp&&\(ambiguous\|\|candidateIps\.size!==1\|\|candidateMacs\.size!==1\)\)/);
+  assert.match(app, /MAC guardado neste equipamento\. O Gateway não escolheu um IP partilhado pelo extensor/);
   assert.match(app, /state\.tuyaDevices=normalizeTuyaInventory\(savedConfig\.tuya\?\.devices\|\|state\.tuyaDevices\)/);
   assert.match(app, /runGatewayTuyaLanDiagnostics\(1,device\.device_id\)[\s\S]*?local_responded[\s\S]*?state\.gatewayDeviceInventory=Array\.isArray\(inventory\.devices\)/);
   assert.match(app, /if\(!requestedIp\|\|!requestedMac\)[\s\S]*?scanGatewayLocalNetwork\(\)/);

@@ -723,6 +723,55 @@ async function loadScheduledReportHelpers() {
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 }
 
+async function loadDeliveryOutboxHelpers(temp) {
+  const source = await readFile(service, 'utf8');
+  const start = source.indexOf('// BEGIN report-delivery-outbox');
+  const end = source.indexOf('// END report-delivery-outbox');
+  assert.ok(start !== -1 && end > start, 'delivery outbox helper markers must exist');
+  const imports = `import { lstat, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';\nimport { join } from 'node:path';\nimport { randomUUID } from 'node:crypto';\nconst cwd = ${JSON.stringify(temp)};\nconst base = 'https://gateway.invalid/api/v1/intelligence';\n`;
+  const code = `${imports}${source.slice(start, end)}\nexport { persistDeliveryRecord, flushDeliveryOutbox };`;
+  return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+}
+
+test('delivery outbox keeps rejected requests after failed upload and removes them after retry succeeds', async t => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'solarminer-report-delivery-outbox-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const { persistDeliveryRecord, flushDeliveryOutbox } = await loadDeliveryOutboxHelpers(temp);
+  const record = { id: '11111111-1111-5111-8111-111111111111', topic_id: 'readings',
+    scheduled_for_utc: '2026-01-01T00:05:00.000Z', attempted_at: '2026-01-01T00:06:00.000Z',
+    request_sha256: 'a'.repeat(64), submitted_payload: '{"report_text":"original"}',
+    gateway_http_status: 422, gateway_response: 'schema rejected report', error_code: 'gateway_rejected_422',
+    delivery_status: 'rejected' };
+  await persistDeliveryRecord(record);
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  const originalToken = process.env.SOLARMINER_INTELLIGENCE_TOKEN;
+  const requests = [];
+  try {
+    process.env.SOLARMINER_INTELLIGENCE_TOKEN = 'outbox-test-token';
+    console.error = () => {};
+    globalThis.fetch = async (url, options) => {
+      requests.push({ url, body: JSON.parse(options.body) });
+      return { ok: false, status: 503 };
+    };
+    await flushDeliveryOutbox();
+    const storedPath = path.join(temp, 'report-delivery-outbox', `${record.id}.json`);
+    assert.equal(JSON.parse(await readFile(storedPath, 'utf8')).submitted_payload, record.submitted_payload);
+    assert.equal(requests[0].body.gateway_http_status, 422);
+    assert.equal(requests[0].body.submitted_payload, record.submitted_payload);
+
+    globalThis.fetch = async () => ({ ok: true, status: 201, json: async () => ({ status: 'recorded' }) });
+    await flushDeliveryOutbox();
+    await assert.rejects(readFile(storedPath, 'utf8'), error => error.code === 'ENOENT');
+    assert.equal(requests[0].url, 'https://gateway.invalid/api/v1/intelligence/analysis-delivery-failures');
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.error = originalError;
+    if (originalToken === undefined) delete process.env.SOLARMINER_INTELLIGENCE_TOKEN;
+    else process.env.SOLARMINER_INTELLIGENCE_TOKEN = originalToken;
+  }
+});
+
 const scheduledTopicFixture = { id: 'solar_forecast', title: 'Precisão da previsão solar' };
 const validScheduledReport = { title: 'Precisão da previsão solar', summary: 'A avaliação foi concluída com evidência disponível.',
   findings: [{ title: 'Desvio observado', observed: 'A previsão excedeu a medição disponível.',

@@ -540,8 +540,9 @@ def validate_config(payload: Any, existing: dict[str, Any] | None = None) -> dic
             # accepted only when it is a valid private address; cloud APIs can
             # also return a public/NAT address, which must never be used as a
             # local control target.
-            local_ip_value = device.get("local_ip") or previous.get("local_ip")
-            if not local_ip_value:
+            clear_local_ip = "local_ip" in device and not str(device.get("local_ip") or "").strip()
+            local_ip_value = None if clear_local_ip else (device.get("local_ip") or previous.get("local_ip"))
+            if not local_ip_value and not clear_local_ip:
                 cloud_ip = device.get("ip") or previous.get("ip")
                 try:
                     local_ip_value = _private_ip(cloud_ip) if cloud_ip else None
@@ -549,6 +550,8 @@ def validate_config(payload: Any, existing: dict[str, Any] | None = None) -> dic
                     local_ip_value = None
             if local_ip_value:
                 normalized_device["local_ip"] = _private_ip(local_ip_value)
+            elif clear_local_ip:
+                normalized_device.pop("local_ip", None)
             local_mac_value = device.get("local_mac", previous.get("local_mac", ""))
             if local_mac_value:
                 if not isinstance(local_mac_value, str) or not re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", local_mac_value.strip()):

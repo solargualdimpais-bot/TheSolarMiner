@@ -692,6 +692,21 @@ def test_tuya_device_profile_is_derived_automatically_from_cloud_type_and_catego
     assert "device_kind_override" not in auto["tuya"]["devices"][0]
 
 
+def test_tuya_explicitly_clearing_stale_ip_preserves_mac_identity():
+    existing = {"tuya": {"region": "eu_central", "client_id": "client-id", "client_secret": "secret-value-123", "devices": [{
+        "device_id": "relay_123", "name": "Relay", "local_mac": "AA:BB:CC:DD:EE:77",
+        "local_ip": "192.168.1.77", "local_key": "private-key-123",
+    }]}}
+    updated = integrations.validate_config({"tuya": {"region": "eu_central", "client_id": "client-id", "client_secret": "secret-value-123", "devices": [{
+        "device_id": "relay_123", "name": "Relay", "local_mac": "AA:BB:CC:DD:EE:77", "local_ip": "",
+    }]}}, existing=existing)
+
+    device = updated["tuya"]["devices"][0]
+    assert "local_ip" not in device
+    assert device["local_mac"] == "AA:BB:CC:DD:EE:77"
+    assert device["local_key"] == "private-key-123"
+
+
 def test_ev_charger_profile_is_specific_and_exposes_ev_label():
     profile = integrations.classify_tuya_device({
         "category": "evse", "product_name": "AC Wallbox Charger", "functions": [],

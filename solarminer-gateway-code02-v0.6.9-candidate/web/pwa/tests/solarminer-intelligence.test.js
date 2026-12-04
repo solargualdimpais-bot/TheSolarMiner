@@ -111,6 +111,11 @@ test('PWA uses authenticated Gateway endpoints for provider setup, revocation an
   assert.match(app, /OpenClaude ativo, mas ainda não pronto/);
   assert.match(app, /OpenClaude indisponível/);
   assert.match(app, /refreshGatewayIntelligenceReviews/);
+  assert.match(app, /delivery_failures/);
+  assert.match(app, /Relatório não aceite pelo Gateway/);
+  assert.match(app, /Ver pedido enviado/);
+  assert.match(app, /delivery\.submitted_payload/);
+  assert.match(app, /Ver conteúdo enviado/);
   assert.match(app, /gateway-intelligence-apply-selected[\s\S]*?createGatewayIntelligenceUpdateBatch/);
   assert.match(app, /key\.value = ""/);
   assert.match(app, /refreshGatewayIntelligenceAnalysisSettings/);
