@@ -559,7 +559,16 @@ test('development session confines source edits to its isolated checkout and sti
   const workspace = path.join(temp, 'workspace');
   await mkdir(path.join(workspace, 'src'), { recursive: true });
   await mkdir(path.join(workspace, 'tests'), { recursive: true });
+  await mkdir(path.join(workspace, 'src', 'solarminer_gateway'), { recursive: true });
+  await mkdir(path.join(workspace, 'packaging'), { recursive: true });
+  await mkdir(path.join(workspace, 'tools', 'solarminer_intelligence_mcp'), { recursive: true });
+  await mkdir(path.join(workspace, 'web', 'pwa', 'tests'), { recursive: true });
   await writeFile(path.join(workspace, 'src', 'engine.py'), 'def calculate(): return 1\n');
+  await writeFile(path.join(workspace, 'src', 'solarminer_gateway', 'app.py'), '# protected gateway API\n');
+  await writeFile(path.join(workspace, 'src', 'solarminer_gateway', 'energy_engine.py'), '# protected energy engine\n');
+  await writeFile(path.join(workspace, 'packaging', 'solarminer-intelligence.service'), '# protected service unit\n');
+  await writeFile(path.join(workspace, 'tools', 'solarminer_intelligence_mcp', 'agent-service.mjs'), '// protected agent control\n');
+  await writeFile(path.join(workspace, 'web', 'pwa', 'tests', 'existing.test.js'), '// existing PWA test\n');
   await writeFile(path.join(workspace, 'tests', 'test_existing.py'), 'def test_existing(): assert True\n');
   const mockPath = path.join(temp, 'mock-sdk.mjs');
   const reportPath = path.join(temp, 'tool-report.json');
@@ -571,8 +580,14 @@ export async function* query({ options }) {
   const tools = {
     sourceEdit: await options.canUseTool('Edit', { file_path: root + '/src/engine.py' }),
     addRegressionTest: await options.canUseTool('Write', { file_path: root + '/tests/test_new.py' }),
+    addPwaRegressionTest: await options.canUseTool('Write', { file_path: root + '/web/pwa/tests/new.test.js' }),
     workspaceTests: await options.canUseTool('mcp__solarminer__solarminer_validate_intelligence_workspace', { suite: 'intelligence' }),
     existingTestEdit: await options.canUseTool('Edit', { file_path: root + '/tests/test_existing.py' }),
+    nestedExistingTestEdit: await options.canUseTool('Edit', { file_path: root + '/web/pwa/tests/existing.test.js' }),
+    gatewayApiEdit: await options.canUseTool('Edit', { file_path: root + '/src/solarminer_gateway/app.py' }),
+    energyEngineEdit: await options.canUseTool('Edit', { file_path: root + '/src/solarminer_gateway/energy_engine.py' }),
+    serviceUnitEdit: await options.canUseTool('Edit', { file_path: root + '/packaging/solarminer-intelligence.service' }),
+    agentControlEdit: await options.canUseTool('Edit', { file_path: root + '/tools/solarminer_intelligence_mcp/agent-service.mjs' }),
     traversal: await options.canUseTool('Edit', { file_path: root + '/../../outside.py' }),
     shell: await options.canUseTool('Bash', { command: 'echo unsafe' }),
     mcpRead: await options.canUseTool('mcp__solarminer__solarminer_snapshot', {}, {}),
@@ -627,15 +642,22 @@ export async function* query({ options }) {
   assert.equal(report.cwd, workspace);
   assert.deepEqual(report.sourceEdit, { behavior: 'allow' });
   assert.deepEqual(report.addRegressionTest, { behavior: 'allow' });
+  assert.deepEqual(report.addPwaRegressionTest, { behavior: 'allow' });
   assert.deepEqual(report.workspaceTests, { behavior: 'allow' });
   assert.equal(report.existingTestEdit.behavior, 'deny');
+  assert.equal(report.nestedExistingTestEdit.behavior, 'deny');
+  assert.equal(report.gatewayApiEdit.behavior, 'deny');
+  assert.equal(report.energyEngineEdit.behavior, 'deny');
+  assert.equal(report.serviceUnitEdit.behavior, 'deny');
+  assert.equal(report.agentControlEdit.behavior, 'deny');
   assert.equal(report.traversal.behavior, 'deny');
   assert.equal(report.shell.behavior, 'deny');
   assert.deepEqual(report.mcpRead, { behavior: 'allow' });
-  assert.equal(auditRequests.length, 5);
-  assert.deepEqual(auditRequests.map(item => item.tool), ['Edit', 'Write', 'Edit', 'Edit', 'Bash']);
+  assert.equal(auditRequests.length, 11);
+  assert.deepEqual(auditRequests.map(item => item.tool), ['Edit', 'Write', 'Write', 'Edit', 'Edit', 'Edit', 'Edit', 'Edit', 'Edit', 'Edit', 'Bash']);
   assert.deepEqual(auditRequests.map(item => item.event), [
-    'workspace_file_edit', 'workspace_file_write', 'tool_denied', 'tool_denied', 'tool_denied',
+    'workspace_file_edit', 'workspace_file_write', 'workspace_file_write', 'tool_denied', 'tool_denied',
+    'tool_denied', 'tool_denied', 'tool_denied', 'tool_denied', 'tool_denied', 'tool_denied',
   ]);
   assert.equal(auditRequests[0].path, 'src/engine.py');
 });
@@ -690,4 +712,164 @@ test('scheduled analysis replaces the five-minute daily review and the old endpo
   assert.doesNotMatch(source, /runScheduledReview/);
   assert.equal(requests.length, 0);
   assert.equal(JSON.stringify(requests).includes('sk-test'), false);
+});
+
+async function loadScheduledReportHelpers() {
+  const source = await readFile(service, 'utf8');
+  const start = source.indexOf('// BEGIN scheduled-report-parsing');
+  const end = source.indexOf('// END scheduled-report-parsing');
+  assert.ok(start !== -1 && end > start, 'scheduled report helper markers must exist');
+  const code = `${source.slice(start, end)}\nexport { createFinalAnswerTracker, extractReportObject, parseScheduledReport, prepareScheduledReport, scheduledReportRepairPrompt };`;
+  return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+}
+
+const scheduledTopicFixture = { id: 'solar_forecast', title: 'Precisão da previsão solar' };
+const validScheduledReport = { title: 'Precisão da previsão solar', summary: 'A avaliação foi concluída com evidência disponível.',
+  findings: [{ title: 'Desvio observado', observed: 'A previsão excedeu a medição disponível.',
+    suggestion: 'Verificar a calibração na próxima avaliação.', evidence: ['Energy Engine, leitura de hoje'],
+    files: [], test_plan: 'Comparar previsão e medição em condições equivalentes.' }] };
+
+test('scheduled report parser extracts one complete JSON object from narration, fences and think blocks', async () => {
+  const { parseScheduledReport } = await loadScheduledReportHelpers();
+  const json = JSON.stringify(validScheduledReport);
+  for (const answer of [json, `Introdução do modelo.\n${json}\nFim.`, `\`\`\`json\n${json}\n\`\`\``, `<think>raciocínio omitido</think>\n${json}`]) {
+    const parsed = parseScheduledReport(answer, scheduledTopicFixture);
+    assert.equal(parsed.errorCode, undefined, answer.slice(0, 40));
+    assert.equal(parsed.findings.length, 1);
+    assert.equal(parsed.reportText, answer, 'preserve the exact model answer for diagnosis');
+  }
+});
+
+test('scheduled report parser rejects ambiguous, truncated and incomplete reports', async () => {
+  const { parseScheduledReport } = await loadScheduledReportHelpers();
+  const json = JSON.stringify(validScheduledReport);
+  const invalid = [json + '\n' + json, json.slice(0, -8), '["not a report"]',
+    JSON.stringify({ ...validScheduledReport, summary: '' }),
+    JSON.stringify({ ...validScheduledReport, findings: Array(4).fill(validScheduledReport.findings[0]) }),
+    JSON.stringify({ ...validScheduledReport, findings: [{ ...validScheduledReport.findings[0], evidence: [] }] }),
+    JSON.stringify({ summary: 'No title was returned.', findings: [] })];
+  for (const answer of invalid) {
+    const parsed = parseScheduledReport(answer, scheduledTopicFixture);
+    assert.equal(parsed.errorCode, 'analysis_response_invalid', answer.slice(0, 50));
+    assert.deepEqual(parsed.findings, []);
+    assert.equal(parsed.reportText, answer);
+  }
+});
+
+test('final answer tracker ignores tool narration and uses a successful SDK result only as fallback', async () => {
+  const { createFinalAnswerTracker } = await loadScheduledReportHelpers();
+  const text = value => [{ type: 'text', text: value }];
+  const tracker = createFinalAnswerTracker();
+  tracker.observe({ type: 'assistant' }, text('Vou consultar os dados.'), 1);
+  tracker.observe({ type: 'assistant' }, text(JSON.stringify(validScheduledReport)), 0);
+  tracker.observe({ type: 'assistant' }, text(''), 0);
+  assert.deepEqual(tracker.get(), { text: JSON.stringify(validScheduledReport), source: 'assistant_text_message' });
+  const fallback = createFinalAnswerTracker();
+  fallback.observe({ type: 'assistant' }, text('Narração sem chamada de ferramenta.'), 1);
+  fallback.observe({ type: 'result', subtype: 'success', result: JSON.stringify(validScheduledReport) }, [], 0);
+  assert.deepEqual(fallback.get(), { text: JSON.stringify(validScheduledReport), source: 'sdk_result' });
+
+  const invalidated = createFinalAnswerTracker();
+  invalidated.observe({ type: 'assistant' }, text('Texto preliminar antes da ferramenta.'), 0);
+  invalidated.observe({ type: 'assistant' }, text(''), 1);
+  invalidated.observe({ type: 'result', subtype: 'success', result: JSON.stringify(validScheduledReport) }, [], 0);
+  assert.deepEqual(invalidated.get(), { text: JSON.stringify(validScheduledReport), source: 'sdk_result' });
+});
+
+test('scheduled report gets at most one isolated no-tools formatting retry and preserves both answers', async () => {
+  const { prepareScheduledReport } = await loadScheduledReportHelpers();
+  const original = 'O modelo escreveu uma introdução, mas deixou o JSON incompleto.';
+  const correction = JSON.stringify(validScheduledReport);
+  const calls = [];
+  const parsed = await prepareScheduledReport(scheduledTopicFixture, { finalAnswer: original }, async (prompt, options) => {
+    calls.push({ prompt, options });
+    return { finalAnswer: correction };
+  });
+  assert.equal(parsed.errorCode, undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.repairMode, true);
+  assert.equal(calls[0].options.scheduledTopicId, scheduledTopicFixture.id);
+  const stored = JSON.parse(parsed.reportText);
+  assert.equal(stored.original_response, original);
+  assert.equal(stored.correction_response, correction);
+  assert.ok(parsed.reportText.length < 20000, 'stored diagnostics fit the Gateway report_text contract');
+});
+
+test('scheduled report does not retry truncated source or accept a failed second attempt', async () => {
+  const { prepareScheduledReport } = await loadScheduledReportHelpers();
+  let calls = 0;
+  const tooLong = await prepareScheduledReport(scheduledTopicFixture, { finalAnswer: 'x'.repeat(6001) }, async () => {
+    calls += 1;
+    return { finalAnswer: JSON.stringify(validScheduledReport) };
+  });
+  assert.equal(calls, 0);
+  assert.equal(tooLong.errorCode, 'analysis_response_invalid');
+  const original = 'Resposta sem JSON.';
+  const failed = await prepareScheduledReport(scheduledTopicFixture, { finalAnswer: original }, async () => {
+    calls += 1;
+    return { finalAnswer: 'Ainda não é JSON.' };
+  });
+  assert.equal(calls, 1);
+  assert.equal(failed.errorCode, 'analysis_response_invalid');
+  const stored = JSON.parse(failed.reportText);
+  assert.equal(stored.original_response, original);
+  assert.equal(stored.correction_response, 'Ainda não é JSON.');
+});
+
+test('scheduled report bounds combined original and correction diagnostics to the Gateway contract', async () => {
+  const { prepareScheduledReport } = await loadScheduledReportHelpers();
+  const original = 'x'.repeat(6000);
+  const oversizedCorrection = 'y'.repeat(13000);
+  const parsed = await prepareScheduledReport(scheduledTopicFixture, { finalAnswer: original }, async () => ({
+    finalAnswer: oversizedCorrection,
+  }));
+  assert.equal(parsed.errorCode, 'analysis_response_invalid');
+  assert.ok(parsed.reportText.length < 20000);
+  const stored = JSON.parse(parsed.reportText);
+  assert.equal(stored.original_response, original);
+  assert.equal(stored.correction_response.length, 12000);
+  assert.equal(stored.correction_truncated, true);
+
+  const escaped = await prepareScheduledReport(scheduledTopicFixture, { finalAnswer: '\u0001'.repeat(6000) }, async () => ({
+    finalAnswer: '\u0002'.repeat(12000),
+  }));
+  assert.ok(escaped.reportText.length < 20000, 'JSON escaping must also stay within report_text contract');
+  const escapedStored = JSON.parse(escaped.reportText);
+  assert.equal(escapedStored.original_truncated, true);
+  assert.equal(escapedStored.correction_truncated, true);
+});
+
+test('proposal path mapper preserves repository paths for Gateway and standalone PWA files', async () => {
+  const source = await readFile(service, 'utf8');
+  const start = source.indexOf('// BEGIN workspace-change-parsing');
+  const end = source.indexOf('// END workspace-change-parsing');
+  assert.ok(start !== -1 && end > start);
+  const code = `${source.slice(start, end)}\nexport { parseWorkspaceChanges };`;
+  const { parseWorkspaceChanges } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  const parsed = parseWorkspaceChanges(' M solarminer-gateway-code02-v0.6.9-candidate/packaging/control\0 M the-solar-miner-pwa-v0.5.7-candidate/index.html\0');
+  assert.deepEqual(parsed.map(({ path, workspace_path }) => ({ path, workspace_path })), [
+    { path: 'solarminer-gateway-code02-v0.6.9-candidate/packaging/control', workspace_path: 'solarminer-gateway-code02-v0.6.9-candidate/packaging/control' },
+    { path: 'the-solar-miner-pwa-v0.5.7-candidate/index.html', workspace_path: 'the-solar-miner-pwa-v0.5.7-candidate/index.html' },
+  ]);
+  assert.throws(() => parseWorkspaceChanges(' M unapproved-secrets.txt\0'), /workspace_change_path_not_allowed/);
+  assert.throws(() => parseWorkspaceChanges(' M the-solar-miner-pwa-v0.5.7-candidate/private-token.txt\0'), /workspace_change_path_not_allowed/);
+});
+
+test('repository-relative resolver reaches the monorepo candidate and PWA without escaping the checkout', async t => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'solarminer-repository-path-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const root = path.join(temp, 'repo');
+  const workspace = path.join(root, 'solarminer-gateway-code02-v0.6.9-candidate');
+  await mkdir(workspace, { recursive: true });
+  const source = await readFile(service, 'utf8');
+  const start = source.indexOf('// BEGIN repository-relative-path');
+  const end = source.indexOf('// END repository-relative-path');
+  assert.ok(start !== -1 && end > start);
+  const code = `import { lstat } from 'node:fs/promises';\nimport { isAbsolute, join, relative, resolve, sep } from 'node:path';\nconst developmentWorkspace = ${JSON.stringify(workspace)};\nasync function gitWorkspace() { return { stdout: ${JSON.stringify(root)} + '\\n' }; }\n${source.slice(start, end)}\nexport { repositoryRelativePath };`;
+  const { repositoryRelativePath } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  const candidate = await repositoryRelativePath('solarminer-gateway-code02-v0.6.9-candidate/packaging/control');
+  const standalone = await repositoryRelativePath('the-solar-miner-pwa-v0.5.7-candidate/package.json');
+  assert.equal(candidate.target, path.join(root, 'solarminer-gateway-code02-v0.6.9-candidate', 'packaging', 'control'));
+  assert.equal(standalone.target, path.join(root, 'the-solar-miner-pwa-v0.5.7-candidate', 'package.json'));
+  assert.equal(await repositoryRelativePath('../outside.txt'), null);
 });
