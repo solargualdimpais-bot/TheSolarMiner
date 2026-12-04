@@ -374,6 +374,44 @@ function workspaceRelativePath(rawPath) {
   return { target, relativePath, auditPath: relativePath.split(sep).join('/') };
 }
 
+// BEGIN repository-relative-path
+let repositoryRootPromise = null;
+async function repositoryRelativePath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath || rawPath.includes('\0') || isAbsolute(rawPath)) return null;
+  if (!repositoryRootPromise) {
+    repositoryRootPromise = gitWorkspace(['rev-parse', '--show-toplevel']).then(({ stdout }) => {
+      const root = resolve(stdout.trim());
+      const workspacePath = relative(root, developmentWorkspace);
+      if (workspacePath === '..' || workspacePath.startsWith(`..${sep}`) || isAbsolute(workspacePath)) {
+        throw new Error('development_workspace_outside_repository');
+      }
+      return root;
+    }).catch(error => { repositoryRootPromise = null; throw error; });
+  }
+  const root = await repositoryRootPromise;
+  const target = resolve(root, rawPath);
+  const relativePath = relative(root, target);
+  if (!relativePath || relativePath === '.' || relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) return null;
+  const components = relativePath.split(sep);
+  let cursor = root;
+  try {
+    const rootInfo = await lstat(root);
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return null;
+    for (const component of components) {
+      cursor = join(cursor, component);
+      try {
+        const info = await lstat(cursor);
+        if (info.isSymbolicLink()) return null;
+      } catch (error) {
+        if (error?.code !== 'ENOENT') return null;
+        break;
+      }
+    }
+  } catch { return null; }
+  return { target, relativePath, auditPath: relativePath.split(sep).join('/') };
+}
+// END repository-relative-path
+
 async function isWorkspaceToolAllowed(name, input) {
   if (!developmentFileTools.has(name) || !input || typeof input !== 'object') return false;
   const rawPath = ['Read', 'Edit', 'Write'].includes(name) ? input.file_path : input.path;
@@ -388,6 +426,16 @@ async function isWorkspaceToolAllowed(name, input) {
   const { target, relativePath } = resolved;
   const components = relativePath.split(sep);
   if (components.includes('.git') || components.some(part => part === '.github')) return false;
+  if (['Edit', 'Write'].includes(name)) {
+    const normalized = relativePath.split(sep).join('/');
+    const protectedPaths = [
+      /^packaging\//,
+      /^src\/solarminer_gateway\/(?:app|identity|energy_engine|energy_registry|smart_device_engine|connectors|connector_[^/]+|deye_modbus|shelly_[^/]+|tuya_[^/]+|signed_activation|deployment_recovery|database_backup|recovery|system_update_pipeline|updates|update_[^/]+|scheduled_update_check|worker_ipc|intelligence_bootstrap_[^/]+|system_components)\.py$/,
+      /^tools\/solarminer_intelligence_mcp\/(?:agent-service|server|sdk-diagnostics|scheduled-analysis-policy)\.(?:mjs|js)$/,
+      /^web\/pwa\/(?:service-worker\.js|manifest\.webmanifest|[^/]*auth[^/]*)$/i,
+    ];
+    if (protectedPaths.some(pattern => pattern.test(normalized))) return false;
+  }
   let cursor = developmentWorkspace;
   try {
     const rootInfo = await lstat(developmentWorkspace);
@@ -403,7 +451,9 @@ async function isWorkspaceToolAllowed(name, input) {
       }
     }
   } catch { return false; }
-  if (components[0] === 'tests' && ['Edit', 'Write'].includes(name)) {
+  const isTestPath = components.some(component => ['test', 'tests', '__tests__'].includes(component)) ||
+    /(?:^|\/)[^/]+\.(?:test|spec)\.(?:mjs|cjs|js|ts|py)$/.test(relativePath.split(sep).join('/'));
+  if (isTestPath && ['Edit', 'Write'].includes(name)) {
     try { await stat(target); return false; }
     catch (error) { if (error?.code !== 'ENOENT') return false; }
   }
@@ -520,7 +570,7 @@ async function localModelStatus() {
 }
 
 async function runAnalysis(prompt, { development = false, provider = 'ollama', diagnosticId = null,
-  timeoutOverrideMs = null, scheduledTopicId = null } = {}) {
+  timeoutOverrideMs = null, scheduledTopicId = null, repairMode = false } = {}) {
   if (scheduledTopicId !== null && !['readings', 'solar_forecast', 'gateway_communication',
     'automations', 'software_quality', 'surplus_management'].includes(scheduledTopicId)) {
     throw new Error('scheduled_analysis_topic_invalid');
@@ -569,12 +619,15 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
       prompt,
       options: {
         cwd: development ? developmentWorkspace : cwd,
-        sessionId: development ? await persistentSessionId(true) : process.env.SOLARMINER_INTELLIGENCE_SESSION_ID || await persistentSessionId(),
+        sessionId: repairMode ? randomUUID() : development ? await persistentSessionId(true)
+          : process.env.SOLARMINER_INTELLIGENCE_SESSION_ID || await persistentSessionId(),
         permissionMode: 'default',
         model: inference.model,
         env: inference.env,
         abortController,
-        systemPrompt: scheduledTopicId
+        systemPrompt: repairMode
+          ? 'You are reformatting one supplied SolarMiner report. Do not use tools, add evidence, infer facts, or refer to prior sessions. Return only the supplied information in the required JSON structure. If a finding is incomplete, omit it; if no complete findings remain, return an empty findings array and explain that in the summary.'
+          : scheduledTopicId
           ? `You are SolarMiner Intelligence performing the scheduled read-only evaluation for topic ${scheduledTopicId}. Use only the topic-specific read-only MCP tools exposed to you. Read the minimum relevant evidence, call each necessary source no more than once, and do not request unrelated datasets or repeat a query. Preserve source, timestamp, freshness, and unavailable/truncated markers. Never infer missing facts. Produce a concise valid JSON report with at most three concrete findings; each finding must cite evidence and may propose a code change, but must never execute changes or control devices. If evidence is insufficient, return zero findings and state why in the summary.`
           : development
           ? 'You are SolarMiner Intelligence in an isolated source-development session. Use the read-only SolarMiner MCP tools to verify the reported problem, then make a focused code change in this checkout only when evidence supports it. Add new regression tests when useful, but do not edit existing test files, release workflows, Git metadata, signing material, or claim tests were run. After a source change, invoke solarminer_validate_intelligence_workspace with gateway-python for Gateway Python changes, intelligence for MCP/agent changes, or both when appropriate, and report the exact results. You have no shell or publication tools. Do not access or modify the live installation, database, settings, services, or devices. Report evidence, exact changed files, and validation still required. Essential energy and protection behavior must remain local and independent of the cloud model.'
@@ -600,6 +653,10 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
           },
         },
         canUseTool: async (name, input) => {
+          if (repairMode) {
+            await auditDeniedTool(name);
+            return { behavior: 'deny', message: 'Tools are disabled while reformatting a report.' };
+          }
           if (allowedTools.has(name)) return { behavior: 'allow' };
           if (development && name === developmentValidationTool) return { behavior: 'allow' };
           if (development && await isWorkspaceToolAllowed(name, input)) {
@@ -623,6 +680,7 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
       },
     });
     const text = [];
+    const finalAnswerTracker = createFinalAnswerTracker();
     updateRequestDiagnostic(diagnosticId, { stage: 'sdk_stream_wait' });
     for await (const message of agentQuery) {
       const messageType = typeof message?.type === 'string' ? message.type : 'unknown';
@@ -676,9 +734,11 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
       if (messageType === 'assistant') {
         for (const item of textBlocks) text.push(item.text);
       }
+      finalAnswerTracker.observe(message, textBlocks, toolUses);
     }
     const answer = text.join('\n').trim().slice(0, 16000);
-    if (!answer) {
+    const finalAnswer = finalAnswerTracker.get();
+    if (!answer && !finalAnswer.text) {
       const entry = typeof diagnosticId === 'string' ? requestDiagnostics.get(diagnosticId) : null;
       const stage = entry?.sdk_assistant_text_blocks
         ? 'sdk_assistant_text_empty' : 'sdk_stream_complete_no_assistant_text';
@@ -686,7 +746,7 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
       throw new Error('analysis_returned_no_text');
     }
     updateRequestDiagnostic(diagnosticId, { stage: 'sdk_completed', state: 'completed' });
-    return { status: 'ok', answer, provider };
+    return { status: 'ok', answer, provider, finalAnswer: finalAnswer.text, finalAnswerSource: finalAnswer.source };
   } catch (error) {
     const current = typeof diagnosticId === 'string' ? requestDiagnostics.get(diagnosticId) : null;
     const safeError = sanitizeSdkError(error);
@@ -741,41 +801,166 @@ async function loadAnalysisSchedule() {
   return response.json();
 }
 
-function parseScheduledReport(answer, topic) {
-  const text = answer.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-  let report;
-  try { report = JSON.parse(text); } catch { report = null; }
-  if (!report || typeof report !== 'object' || Array.isArray(report)) {
-    return { title: topic.title, summary: 'O agente não devolveu o relatório no formato estruturado esperado.',
-      findings: [], reportText: answer, errorCode: 'analysis_response_invalid' };
+// BEGIN scheduled-report-parsing
+function createFinalAnswerTracker() {
+  let finalText = '';
+  let resultText = '';
+  return {
+    observe(message, textBlocks, toolUses) {
+      if (message?.type === 'assistant') {
+        const text = textBlocks.map(item => item.text).join('\n').trim();
+        if (toolUses > 0) finalText = '';
+        else if (text) finalText = text;
+      } else if (message?.type === 'result' && message.subtype === 'success' &&
+          typeof message.result === 'string' && message.result.trim()) {
+        resultText = message.result.trim();
+      }
+    },
+    get() {
+      const text = finalText || resultText;
+      return { text: text.slice(0, 16000), source: finalText ? 'assistant_text_message' : resultText ? 'sdk_result' : 'none' };
+    },
+  };
+}
+
+function stripModelWrappers(text) {
+  return String(text).replace(/<think>[\s\S]*?<\/think>/gi, ' ').trim();
+}
+
+function jsonObjectCandidates(text) {
+  const found = [];
+  let stack = [];
+  let rootStart = -1;
+  let rootType = '';
+  let inString = false;
+  let escaped = false;
+  let incomplete = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (stack.length && char === '"') { inString = true; continue; }
+    if (char === '{' || char === '[') {
+      if (!stack.length) { rootStart = index; rootType = char; }
+      stack.push(char);
+      continue;
+    }
+    if (char !== '}' && char !== ']') continue;
+    const expected = char === '}' ? '{' : '[';
+    if (!stack.length || stack.at(-1) !== expected) {
+      if (rootStart >= 0) incomplete = true;
+      stack = [];
+      rootStart = -1;
+      rootType = '';
+      continue;
+    }
+    stack.pop();
+    if (!stack.length) {
+      if (rootType === '{') {
+        try {
+          const value = JSON.parse(text.slice(rootStart, index + 1));
+          if (value && typeof value === 'object' && !Array.isArray(value)) found.push(value);
+        } catch { /* Balanced prose braces are not JSON candidates. */ }
+      }
+      rootStart = -1;
+      rootType = '';
+    }
   }
-  if (!Array.isArray(report.findings)) {
-    return { title: topic.title, summary: 'O relatório não contém uma lista de propostas válida.', findings: [],
-      reportText: answer, errorCode: 'analysis_response_invalid' };
-  }
-  let malformedFinding = false;
-  const findings = report.findings.slice(0, 12).flatMap(item => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) { malformedFinding = true; return []; }
+  if (stack.length) incomplete = true;
+  return { found, incomplete };
+}
+
+function extractReportObject(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const scan = jsonObjectCandidates(stripModelWrappers(text));
+  if (scan.incomplete || scan.found.length !== 1) return null;
+  const report = scan.found[0];
+  return Array.isArray(report.findings) ? report : null;
+}
+
+function parseScheduledReport(answer, topic, { rawText = answer } = {}) {
+  const report = extractReportObject(answer);
+  const invalid = () => ({ title: topic.title,
+    summary: 'O agente não devolveu um relatório completo no formato estruturado esperado.',
+    findings: [], reportText: rawText, errorCode: 'analysis_response_invalid' });
+  if (!report || typeof report.title !== 'string' || !report.title.trim() ||
+      typeof report.summary !== 'string' || !report.summary.trim() || report.findings.length > 3) return invalid();
+  const findings = [];
+  for (const item of report.findings) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return invalid();
     const title = typeof item.title === 'string' ? item.title.trim().slice(0, 180) : '';
     const observed = typeof item.observed === 'string' ? item.observed.trim().slice(0, 4000) : '';
     const suggestion = typeof item.suggestion === 'string' ? item.suggestion.trim().slice(0, 4000) : '';
-    if (!title || !observed || !suggestion) { malformedFinding = true; return []; }
-    return [{ title, observed, suggestion,
-      evidence: Array.isArray(item.evidence) ? item.evidence.filter(value => typeof value === 'string').slice(0, 12) : [],
+    const evidence = Array.isArray(item.evidence)
+      ? item.evidence.filter(value => typeof value === 'string' && value.trim()).slice(0, 12) : [];
+    if (!title || !observed || !suggestion || !evidence.length) return invalid();
+    findings.push({ title, observed, suggestion, evidence,
       files: Array.isArray(item.files) ? item.files.filter(value => typeof value === 'string').slice(0, 24) : [],
-      test_plan: typeof item.test_plan === 'string' ? item.test_plan.slice(0, 2000) : '' }];
-  });
-  if (malformedFinding) {
-    return { title: topic.title, summary: 'Uma ou mais propostas vieram incompletas e não foram guardadas.',
-      findings: [], reportText: answer, errorCode: 'analysis_response_invalid' };
+      test_plan: typeof item.test_plan === 'string' ? item.test_plan.slice(0, 2000) : '' });
   }
-  return {
-    title: typeof report.title === 'string' ? report.title.trim().slice(0, 180) || topic.title : topic.title,
-    summary: typeof report.summary === 'string' ? report.summary.trim().slice(0, 4000) : '',
-    findings,
-    reportText: JSON.stringify({ title: report.title || topic.title, summary: report.summary || '', findings }),
-  };
+  return { title: report.title.trim().slice(0, 180), summary: report.summary.trim().slice(0, 4000),
+    findings, reportText: rawText, report: { title: report.title, summary: report.summary, findings } };
 }
+
+function scheduledReportRepairPrompt(topic, previousAnswer) {
+  const maxChars = 6000;
+  if (typeof previousAnswer !== 'string' || !previousAnswer.trim() || previousAnswer.length > maxChars) return null;
+  return `A resposta anterior à avaliação do tema “${topic.title}” não está no formato exigido. Reorganiza apenas a informação recebida em JSON válido. Não chames ferramentas e não acrescentes factos, evidências, ficheiros, métricas, datas ou propostas. Omite achados sem título, observação, sugestão e evidência; se nenhum estiver completo, devolve findings vazio e explica porquê no summary. Devolve exclusivamente: {"title":"...","summary":"...","findings":[{"title":"...","observed":"...","suggestion":"...","evidence":["..."],"files":["..."],"test_plan":"..."}]}.\n\nResposta anterior:\n${previousAnswer}`;
+}
+
+function boundedRepairReportText(original, correction) {
+  let originalResponse = String(original || '').slice(0, 6000);
+  let correctionResponse = String(correction || '').slice(0, 12000);
+  let originalTruncated = originalResponse.length < String(original || '').length;
+  let correctionTruncated = correctionResponse.length < String(correction || '').length;
+  const serialize = () => JSON.stringify({ original_response: originalResponse,
+    correction_response: correctionResponse,
+    ...(originalTruncated ? { original_truncated: true } : {}),
+    ...(correctionTruncated ? { correction_truncated: true } : {}) });
+  let serialized = serialize();
+  while (serialized.length > 19000 && correctionResponse.length) {
+    correctionResponse = correctionResponse.slice(0, Math.max(0, correctionResponse.length - 500));
+    correctionTruncated = true;
+    serialized = serialize();
+  }
+  while (serialized.length > 19000 && originalResponse.length) {
+    originalResponse = originalResponse.slice(0, Math.max(0, originalResponse.length - 500));
+    originalTruncated = true;
+    serialized = serialize();
+  }
+  return serialized;
+}
+
+async function prepareScheduledReport(topic, initial, analyze = runAnalysis) {
+  const original = typeof initial?.finalAnswer === 'string' ? initial.finalAnswer.trim().slice(0, 16000) : '';
+  let parsed = parseScheduledReport(original, topic, { rawText: original });
+  if (!parsed.errorCode) return parsed;
+  const repairPrompt = scheduledReportRepairPrompt(topic, original);
+  if (!repairPrompt) return { ...parsed, summary: 'Resposta original inválida ou demasiado longa para uma correção segura.' };
+  let correction = '';
+  try {
+    const repaired = await analyze(repairPrompt, {
+      timeoutOverrideMs: 20 * 60 * 1000, scheduledTopicId: topic.id, repairMode: true,
+    });
+    correction = typeof repaired?.finalAnswer === 'string' ? repaired.finalAnswer.trim() : '';
+    const corrected = correction.length <= 12000
+      ? parseScheduledReport(correction, topic, { rawText: correction })
+      : { errorCode: 'analysis_response_invalid' };
+    if (!corrected.errorCode) {
+      return { ...corrected, reportText: boundedRepairReportText(original, correction) };
+    }
+  } catch (error) {
+    const safe = sanitizeSdkError(error);
+    console.error(`scheduled_analysis_repair_failed:${topic.id}:${safe.name}`);
+  }
+  return { ...parsed, reportText: boundedRepairReportText(original, correction),
+    summary: 'A resposta original e a única tentativa de correção não produziram um relatório válido.' };
+}
+// END scheduled-report-parsing
 
 async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {}) {
   let payload;
@@ -790,7 +975,7 @@ async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {
       `Executa a avaliação agendada do tema “${topic.title}” usando os relatórios, erros, dados e ferramentas disponíveis do SolarMiner. Considera apenas evidência observável; identifica fontes e datas, distingue dados atuais, históricos, em cache e indisponíveis. Não examines temas fora deste âmbito e não alteres código, configurações, serviços ou equipamentos. Devolve exclusivamente JSON válido com a forma: {"title":"...","summary":"...","findings":[{"title":"...","observed":"...","suggestion":"...","evidence":["..."],"files":["..."],"test_plan":"..."}]}. Cada finding tem de ser uma proposta concreta, sustentada por evidência, e pode haver zero propostas. Nunca inventes ficheiros, métricas ou resultados de testes.`,
       { timeoutOverrideMs: 2 * 60 * 60 * 1000, scheduledTopicId: topic.id },
     );
-    const parsed = parseScheduledReport(report.answer, topic);
+    const parsed = await prepareScheduledReport(topic, report);
     payload = { title: parsed.title, summary: parsed.summary || 'Avaliação concluída.',
       report_text: parsed.reportText, findings: parsed.findings,
       status: parsed.errorCode ? 'failed' : parsed.findings.length ? 'completed' : 'no_findings',
@@ -893,36 +1078,41 @@ async function gitWorkspace(args) {
   });
 }
 
+// BEGIN workspace-change-parsing
 function parseWorkspaceChanges(statusOutput) {
   const changes = [];
   for (const raw of statusOutput.split('\0').filter(Boolean)) {
     const status = raw.slice(0, 2).trim();
-    const rawFilename = raw.slice(3);
-    const prefix = 'solarminer-gateway-code02-v0.6.9-candidate/';
-    const filename = rawFilename.startsWith(prefix) ? rawFilename.slice(prefix.length) : rawFilename;
+    const filename = raw.slice(3).replaceAll('\\', '/');
+    const candidatePrefix = 'solarminer-gateway-code02-v0.6.9-candidate/';
+    const standalonePrefix = 'the-solar-miner-pwa-v0.5.7-candidate/';
+    const candidatePath = filename.startsWith(candidatePrefix) ? filename.slice(candidatePrefix.length) : '';
+    const isCandidateFile = candidatePath && /^(?:src|web\/pwa|tools\/solarminer_intelligence_mcp|tests|packaging|docs)\//.test(candidatePath);
+    const standalonePath = filename.startsWith(standalonePrefix) ? filename.slice(standalonePrefix.length) : '';
+    const isStandalonePwaFile = /^(?:package\.json|index\.html|service-worker\.js|tests\/(?:first-owner-onboarding|owner-usb-access|gateway-auth-cache|user-automations)\.test\.js|CHANGELOG_V\d+\.md)$/.test(standalonePath);
     if (!filename || !['M', 'A', 'D', '??'].includes(status)) throw new Error('workspace_change_type_not_allowed');
-    if (!/^(?:src|web\/pwa|tools\/solarminer_intelligence_mcp|tests|packaging|docs)\//.test(filename) &&
-        !/^the-solar-miner-pwa-v0\.5\.7-candidate\//.test(filename) ||
-        filename.split(/[\\/]/).some(part => !part || part === '..' || part === '.git' || part === '.github')) {
+    if ((!isCandidateFile && !isStandalonePwaFile) ||
+        filename.split('/').some(part => !part || part === '..' || part === '.git' || part === '.github')) {
       throw new Error('workspace_change_path_not_allowed');
     }
-    changes.push({ path: `solarminer-gateway-code02-v0.6.9-candidate/${filename}`,
-      workspace_path: filename, status: status === '??' || status === 'A' ? 'added' : status === 'D' ? 'removed' : 'modified' });
+    changes.push({ path: filename, workspace_path: filename,
+      status: status === '??' || status === 'A' ? 'added' : status === 'D' ? 'removed' : 'modified' });
   }
   if (!changes.length || changes.length > 64 || new Set(changes.map(item => item.path)).size !== changes.length) {
     throw new Error('workspace_change_count_invalid');
   }
   return changes;
 }
+// END workspace-change-parsing
 
 async function bumpReleaseVersions() {
   const read = async relativePath => {
-    const resolved = workspaceRelativePath(relativePath);
+    const resolved = await repositoryRelativePath(relativePath);
     if (!resolved) throw new Error('release_metadata_path_invalid');
     return readFile(resolved.target, 'utf8');
   };
   const write = async (relativePath, content) => {
-    const resolved = workspaceRelativePath(relativePath);
+    const resolved = await repositoryRelativePath(relativePath);
     if (!resolved) throw new Error('release_metadata_path_invalid');
     await writeFile(resolved.target, content, 'utf8');
   };
@@ -942,6 +1132,8 @@ async function bumpReleaseVersions() {
     'solarminer-gateway-code02-v0.6.9-candidate/packaging/repair-existing-from-usb.sh',
     'solarminer-gateway-code02-v0.6.9-candidate/packaging/solarminer-gateway.service',
     'solarminer-gateway-code02-v0.6.9-candidate/packaging/solarminer-update-failure-report.service',
+    'solarminer-gateway-code02-v0.6.9-candidate/packaging/intelligence-runtime/package.json',
+    'solarminer-gateway-code02-v0.6.9-candidate/packaging/intelligence-runtime/package-lock.json',
     'solarminer-gateway-code02-v0.6.9-candidate/packaging/USB_INSTALL_README.txt',
     'solarminer-gateway-code02-v0.6.9-candidate/packaging/USB_REPAIR_README.txt',
     'solarminer-gateway-code02-v0.6.9-candidate/tests/test_packaging_postinst.py'];
@@ -950,6 +1142,12 @@ async function bumpReleaseVersions() {
     if (!content.includes(gatewayOld)) throw new Error('gateway_release_version_mismatch');
     await write(file, content.replaceAll(gatewayOld, gatewayNew));
   }
+  const buildScriptPath = 'solarminer-gateway-code02-v0.6.9-candidate/packaging/build-deb.sh';
+  const buildScript = await read(buildScriptPath);
+  const oldChangelog = `cp "$ROOT/docs/CHANGELOG_V${gatewayOld.replaceAll('.', '')}.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V${gatewayOld.replaceAll('.', '')}.md"`;
+  const newChangelog = `cp "$ROOT/docs/CHANGELOG_V${gatewayNew.replaceAll('.', '')}.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V${gatewayNew.replaceAll('.', '')}.md"`;
+  if (!buildScript.includes(oldChangelog)) throw new Error('gateway_changelog_package_rule_missing');
+  await write(buildScriptPath, buildScript.includes(newChangelog) ? buildScript : buildScript.replace(oldChangelog, `${oldChangelog}\n${newChangelog}`));
   const embeddedPackage = 'solarminer-gateway-code02-v0.6.9-candidate/web/pwa/package.json';
   const standalonePackage = 'the-solar-miner-pwa-v0.5.7-candidate/package.json';
   const readPackageVersion = async file => {
@@ -1023,19 +1221,19 @@ async function prepareSelectedProposals(body) {
   if (before) throw new Error('development_workspace_not_clean');
   const prompt = `Aplica apenas as propostas selecionadas abaixo ao checkout atual, cuja revisão foi verificada. Confirma cada achado contra o código; ignora propostas sem evidência suficiente e assinala isso na resposta. Faz alterações mínimas e coerentes, acrescenta testes de regressão novos quando necessário e não edites workflows, metadados de release, assinaturas, credenciais, bases de dados nem serviços em produção. Não publiques nem faças commit. Usa os utilitários de ficheiros do checkout. No final resume o que alteraste e os testes que executaste, sem inventar resultados.\n\nLote aprovado pelo Owner:\n${JSON.stringify(body.proposals)}`;
   if (prompt.length > 64000) throw new Error('selected_proposals_too_large');
-  await runAnalysis(prompt, { development: true, provider: 'ollama', timeoutOverrideMs: 2 * 60 * 60 * 1000 });
-  const { stdout: authored } = await gitWorkspace(['-c', 'status.relativePaths=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
-  if (parseWorkspaceChanges(authored).length > 40) throw new Error('workspace_change_count_invalid');
-  await bumpReleaseVersions();
-  const { stdout: after } = await gitWorkspace(['-c', 'status.relativePaths=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
-  const changes = parseWorkspaceChanges(after);
   try {
+    await runAnalysis(prompt, { development: true, provider: 'ollama', timeoutOverrideMs: 2 * 60 * 60 * 1000 });
+    const { stdout: authored } = await gitWorkspace(['-c', 'status.relativePaths=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    if (parseWorkspaceChanges(authored).length > 40) throw new Error('workspace_change_count_invalid');
+    await bumpReleaseVersions();
+    const { stdout: after } = await gitWorkspace(['-c', 'status.relativePaths=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    const changes = parseWorkspaceChanges(after);
     let total = 0;
     for (const item of changes) {
       const workspacePath = item.workspace_path;
       delete item.workspace_path;
       if (item.status === 'removed') { item.content = null; continue; }
-      const file = workspaceRelativePath(workspacePath);
+      const file = await repositoryRelativePath(workspacePath);
       if (!file) throw new Error('workspace_change_path_not_allowed');
       const content = await readFile(file.target, 'utf8');
       total += Buffer.byteLength(content, 'utf8');
@@ -1047,8 +1245,13 @@ async function prepareSelectedProposals(body) {
     return { status: 'validated', batch_id: body.batch_id, base_commit: body.base_commit, changes,
       proposals: body.proposals.map(({ id, title }) => ({ id, title })), test_suites: testSuites };
   } finally {
-    await gitWorkspace(['reset', '--hard', body.base_commit]).catch(() => {});
-    await gitWorkspace(['clean', '-fd']).catch(() => {});
+    try {
+      await gitWorkspace(['reset', '--hard', body.base_commit]);
+      await gitWorkspace(['clean', '-fd']);
+    } catch (error) {
+      console.error(`intelligence_workspace_cleanup_failed:${sanitizeSdkError(error).name}`);
+      throw new Error('development_workspace_cleanup_failed');
+    }
   }
 }
 
@@ -1092,7 +1295,7 @@ const server = http.createServer(async (request, response) => {
       return send(response, 200, published);
     } catch (error) {
       const known = new Set(['apply_proposals_request_invalid', 'apply_proposal_invalid', 'github_source_base_changed',
-        'development_workspace_not_clean', 'analysis_busy', 'analysis_timeout', 'analysis_hourly_limit_reached',
+        'development_workspace_not_clean', 'development_workspace_cleanup_failed', 'analysis_busy', 'analysis_timeout', 'analysis_hourly_limit_reached',
         'workspace_change_type_not_allowed', 'workspace_change_path_not_allowed', 'workspace_change_count_invalid',
         'workspace_change_content_invalid', 'selected_proposals_too_large', 'isolated_gateway-python_tests_failed',
         'isolated_intelligence_tests_failed', 'isolated_pwa_tests_failed', 'analysis_returned_no_text', 'development_workspace_unavailable']);
