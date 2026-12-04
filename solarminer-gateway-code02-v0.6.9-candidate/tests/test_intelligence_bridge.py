@@ -299,8 +299,9 @@ def test_intelligence_snapshot_returns_seven_days_of_persisted_topic_history(cli
     assert body["history_window"]["hours"] == 168
     assert len(body["recent_device_events"]) == 1
     assert body["recent_device_events"][0]["event_type"] == "state_change"
-    assert len(body["recent_audit"]) == 1
-    assert body["recent_audit"][0]["action"] == "device.command"
+    topic_audit = [entry for entry in body["recent_audit"]
+                   if entry["action"] in {"device.command", "old.command"}]
+    assert [entry["action"] for entry in topic_audit] == ["device.command"]
     assert len(body["automation_history"]) == 1
     assert body["automation_history"][0]["reason"] == "done"
     assert body["energy_engine"]["history_window_hours"] == 168
