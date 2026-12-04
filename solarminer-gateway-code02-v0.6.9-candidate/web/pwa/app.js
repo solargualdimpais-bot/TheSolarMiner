@@ -3987,9 +3987,34 @@ async function refreshGatewayIntelligenceReviews() {
   try {
     const result = await readGatewayIntelligenceReviews(30);
     const rows = Array.isArray(result.analyses) ? result.analyses : [];
+    const deliveryFailures = Array.isArray(result.delivery_failures) ? result.delivery_failures : [];
     output.replaceChildren();
     intelligenceProposalCache.clear();
-    if (!rows.length) { output.textContent = "Ainda não há relatórios."; updateIntelligenceApplyButton(); return; }
+    if (!rows.length && !deliveryFailures.length) { output.textContent = "Ainda não há relatórios."; updateIntelligenceApplyButton(); return; }
+    for (const delivery of deliveryFailures) {
+      const card = document.createElement("article"); card.className = "intelligence-review-card intelligence-delivery-failure";
+      const heading = document.createElement("h5"); heading.textContent = "Relatório não aceite pelo Gateway";
+      const time = document.createElement("time"); time.dateTime = delivery.attempted_at || "";
+      time.textContent = `${delivery.topic_title || delivery.topic_id || "Avaliação"} · ${delivery.attempted_at || "hora desconhecida"}`;
+      const reason = document.createElement("p"); reason.className = "intelligence-analysis-error status-failed";
+      reason.textContent = `HTTP ${delivery.gateway_http_status || "sem resposta"} · ${delivery.error_code || "rejeição do Gateway"}. ${String(delivery.gateway_response || "Sem detalhe devolvido pelo Gateway.").slice(0, 1000)}`;
+      const request = document.createElement("details");
+      const summary = document.createElement("summary"); summary.textContent = "Ver pedido enviado";
+      const pre = document.createElement("pre"); pre.className = "intelligence-delivery-payload";
+      try { pre.textContent = JSON.stringify(JSON.parse(delivery.submitted_payload || ""), null, 2); }
+      catch { pre.textContent = delivery.submitted_payload || "Conteúdo enviado indisponível."; }
+      request.append(summary, pre);
+      card.append(heading, time, reason, request);
+      if (delivery.github_url) {
+        const github = document.createElement("a"); github.href = delivery.github_url; github.target = "_blank";
+        github.rel = "noopener noreferrer"; github.textContent = "Registo privado no GitHub"; github.className = "intelligence-audit-link"; card.append(github);
+      } else {
+        const sync = document.createElement("p"); sync.className = "field-note";
+        sync.textContent = delivery.github_sync_status === "failed" ? "O envio para o GitHub falhou; o pedido continua guardado no Gateway." : "Pedido guardado no Gateway; o envio privado para o GitHub não está configurado.";
+        card.append(sync);
+      }
+      output.append(card);
+    }
     for (const analysis of rows) {
       const card = document.createElement("article"); card.className = "intelligence-review-card";
       const heading = document.createElement("h5"); heading.textContent = analysis.title || analysis.topic_title || "Avaliação";
@@ -4004,6 +4029,12 @@ async function refreshGatewayIntelligenceReviews() {
         const sync = document.createElement("p"); sync.className = "field-note";
         sync.textContent = analysis.github_sync_status === "failed" ? "O registo GitHub não foi enviado; a análise continua guardada no Gateway." : "Registo GitHub não configurado; análise guardada no Gateway.";
         card.append(sync);
+      }
+      if (analysis.report_text) {
+        const original = document.createElement("details");
+        const disclosure = document.createElement("summary"); disclosure.textContent = "Ver conteúdo enviado";
+        const pre = document.createElement("pre"); pre.className = "intelligence-delivery-payload"; pre.textContent = analysis.report_text;
+        original.append(disclosure, pre); card.append(original);
       }
       const findings = Array.isArray(analysis.findings) ? analysis.findings : [];
       if (["failed", "skipped"].includes(analysis.status)) {
@@ -4596,22 +4627,35 @@ function openTuyaDeviceEditor(device){
   if(isGatewayChild)editorForm.addEventListener("submit",async event=>{event.preventDefault();event.stopImmediatePropagation();const save=editorForm.querySelector('[type="submit"]'),status=editorForm.querySelector("#tuya-device-edit-status");save.disabled=true;status.textContent="A guardar os dados do dispositivo no Gateway…";try{const config=await readGatewayHardwareIntegrationConfig(),name=editorForm.elements.name.value.trim(),labels={},dpsMap={};for(const input of editorForm.querySelectorAll("[data-tuya-capability-label]"))labels[input.dataset.tuyaCapabilityLabel]=input.value.trim();for(const input of editorForm.querySelectorAll("[data-tuya-dps]"))if(input.value.trim())dpsMap[input.dataset.tuyaDps]=input.value.trim();const devices=(config.tuya?.devices||[]).map(item=>item.device_id===device.device_id?{...item,name,name_source:"local",local_name:name,room:editorForm.elements.room.value.trim(),floor:editorForm.elements.floor.value.trim(),local_dps_map:dpsMap,capability_labels:labels,channel_labels:Object.fromEntries(channels.map(channel=>[channel.code,labels[channel.code]||""]))}:item);const saved=await saveGatewayHardwareIntegrationConfig({tuya:{devices}});state.tuyaDevices=normalizeTuyaInventory(saved.tuya?.devices||devices);status.textContent="Nome, divisão e mapa DPS guardados. A ligação local continua a usar o painel associado.";dialog.close("saved");render();}catch(error){status.textContent=`Não foi possível guardar: ${error.message}`;save.disabled=false;}});
   editorForm.addEventListener("submit",async event=>{
     event.preventDefault();const form=event.currentTarget,save=form.querySelector('[type="submit"]'),status=form.querySelector("#tuya-device-edit-status");let requestedIp=form.elements.local_ip.value.trim(),requestedMac=form.elements.local_mac.value.trim().toUpperCase();if(!requestedIp&&!requestedMac){status.textContent="Indica o IP ou o MAC local para identificar o equipamento na rede.";return;}const compactRequestedMac=String(requestedMac||"").replace(/[^0-9a-f]/gi,"").toUpperCase();if(requestedMac&&compactRequestedMac.length!==12){status.textContent="O MAC local tem de conter 12 dígitos hexadecimais.";return;}if(requestedMac)requestedMac=compactRequestedMac.match(/.{2}/g).join(":");const previouslyVerified=device.local_verified===true&&requestedIp===String(device.local_ip||"").trim()&&requestedMac===String(device.local_mac||"").trim().toUpperCase();save.disabled=true;status.textContent=requestedIp&&requestedMac?"A guardar IP e MAC já indicados…":"A procurar na rede o dado em falta…";
-    let saved,schemaInfo={queried:false,found:Boolean(device.functions?.length||device.status_spec?.length)};
+    let saved,schemaInfo={queried:false,found:Boolean(device.functions?.length||device.status_spec?.length)},macOnlySaved=false;
     try{
       if(!requestedIp||!requestedMac){
-        const scan=await scanGatewayLocalNetwork();
         const compactMac=value=>String(value||"").replace(/[^0-9a-f]/gi,"").toUpperCase();
-        const matches=(scan.hosts||[]).filter(host=>(requestedMac&&compactMac(host.mac)===compactMac(requestedMac))||(requestedIp&&String(host.ip||"").trim()===requestedIp));
-        const candidateIps=new Set(matches.flatMap(host=>[host.ip,...(host.ip_candidates||[])].filter(Boolean)));
-        const candidateMacs=new Set(matches.map(host=>compactMac(host.mac)).filter(value=>value.length===12));
-        if(matches.some(host=>host.mac_ip_conflict)||candidateIps.size>1||candidateMacs.size>1)throw new Error("O Gateway encontrou mais de uma correspondência possível; não escolheu IP nem MAC.");
-        if(candidateIps.size!==1||candidateMacs.size!==1)throw new Error("O Gateway não encontrou na rede o IP ou MAC em falta.");
-        if(requestedIp&&candidateIps.has(requestedIp)===false)throw new Error("O IP indicado não corresponde ao MAC encontrado na rede.");
-        if(requestedMac&&[...candidateMacs][0]!==compactMac(requestedMac))throw new Error("O MAC indicado não corresponde ao IP encontrado na rede.");
-        requestedIp=[...candidateIps][0];requestedMac=[...candidateMacs][0].match(/.{2}/g).join(":");
-        form.elements.local_ip.value=requestedIp;form.elements.local_mac.value=requestedMac;
+        try{
+          const scan=await scanGatewayLocalNetwork();
+          const matches=(scan.hosts||[]).filter(host=>(requestedMac&&compactMac(host.mac)===compactMac(requestedMac))||(requestedIp&&String(host.ip||"").trim()===requestedIp));
+          const candidateIps=new Set(matches.flatMap(host=>[host.ip,...(host.ip_candidates||[])].filter(Boolean)));
+          const candidateMacs=new Set(matches.map(host=>compactMac(host.mac)).filter(value=>value.length===12));
+          const ambiguous=matches.some(host=>host.mac_ip_conflict)||candidateIps.size>1||candidateMacs.size>1;
+          if(requestedMac&&!requestedIp&&(ambiguous||candidateIps.size!==1||candidateMacs.size!==1)){
+            // Persist the user-confirmed identity; an extender's shared MAC
+            // must not be used to guess an IP. The Gateway can retry an exact
+            // MAC lookup on later scans.
+            requestedIp="";macOnlySaved=true;form.elements.local_ip.value="";
+          }else{
+            if(ambiguous)throw new Error("O Gateway encontrou mais de uma correspondência possível; não escolheu IP nem MAC.");
+            if(candidateIps.size!==1||candidateMacs.size!==1)throw new Error("O Gateway não encontrou na rede o IP ou MAC em falta.");
+            if(requestedIp&&candidateIps.has(requestedIp)===false)throw new Error("O IP indicado não corresponde ao MAC encontrado na rede.");
+            if(requestedMac&&[...candidateMacs][0]!==compactMac(requestedMac))throw new Error("O MAC indicado não corresponde ao IP encontrado na rede.");
+            requestedIp=[...candidateIps][0];requestedMac=[...candidateMacs][0].match(/.{2}/g).join(":");
+            form.elements.local_ip.value=requestedIp;form.elements.local_mac.value=requestedMac;
+          }
+        }catch(error){
+          if(requestedMac&&!requestedIp){requestedIp="";macOnlySaved=true;form.elements.local_ip.value="";}
+          else throw error;
+        }
       }
-      status.textContent="MAC localizado; a guardar o IP encontrado e a configuração no Gateway…";
+      status.textContent=macOnlySaved?"A guardar o MAC como identidade permanente; o IP será associado quando a rede permitir uma correspondência única…":"MAC localizado; a guardar o IP encontrado e a configuração no Gateway…";
       const config=await readGatewayHardwareIntegrationConfig(),labels={},dpsMap={};
       for(const input of form.querySelectorAll("[data-tuya-capability-label]"))labels[input.dataset.tuyaCapabilityLabel]=input.value.trim();
       for(const input of form.querySelectorAll("[data-tuya-dps]"))if(input.value.trim())dpsMap[input.dataset.tuyaDps]=input.value.trim();
@@ -4621,6 +4665,11 @@ function openTuyaDeviceEditor(device){
       const persisted=(saved.tuya?.devices||[]).find(item=>item.device_id===device.device_id);
       if(!persisted||String(persisted.local_mac||"").trim().toUpperCase()!==requestedMac)throw new Error("O Gateway não confirmou o MAC local deste dispositivo.");
       if(requestedIp&&String(persisted.local_ip||"").trim()!==requestedIp)throw new Error("O Gateway não confirmou o IP/MAC local deste dispositivo.");
+      if(macOnlySaved){
+        state.tuyaDevices=normalizeTuyaInventory(saved.tuya?.devices||next);
+        status.textContent="MAC guardado neste equipamento. O Gateway não escolheu um IP partilhado pelo extensor; voltará a procurar um endereço quando encontrar uma correspondência única. O controlo LAN fica por confirmar até lá.";
+        save.disabled=false;return;
+      }
       if(!schemaInfo.found&&!previouslyVerified){try{schemaInfo=await refreshTuyaSchemaIfNeeded(device.device_id,saved);}catch(error){schemaInfo={queried:true,found:false,error};}}
     }catch(error){status.textContent=`Falha ao guardar no Gateway: ${error.message}`;save.disabled=false;return;}
     if(previouslyVerified){

@@ -1,7 +1,7 @@
 import http from 'node:http';
-import { lstat, mkdir, open, readFile, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile as execFileCallback } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -960,8 +960,78 @@ async function prepareScheduledReport(topic, initial, analyze = runAnalysis) {
   return { ...parsed, reportText: boundedRepairReportText(original, correction),
     summary: 'A resposta original e a única tentativa de correção não produziram um relatório válido.' };
 }
+
 // END scheduled-report-parsing
 
+// BEGIN report-delivery-outbox
+const deliveryOutbox = join(cwd, 'report-delivery-outbox');
+
+function scheduledDeliveryId(topicId, scheduledFor) {
+  const hex = createHash('sha256').update(`${topicId}:${scheduledFor}`).digest('hex').slice(0, 32).split('');
+  hex[12] = '5';
+  hex[16] = '8';
+  const value = hex.join('');
+  return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20)}`;
+}
+
+async function persistDeliveryRecord(record) {
+  await mkdir(deliveryOutbox, { recursive: true, mode: 0o700 });
+  const directory = await lstat(deliveryOutbox);
+  if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error('delivery_outbox_directory_invalid');
+  const target = join(deliveryOutbox, `${record.id}.json`);
+  const temporary = join(deliveryOutbox, `.${record.id}.${randomUUID()}.tmp`);
+  const file = await open(temporary, 'wx', 0o600);
+  try { await file.writeFile(`${JSON.stringify(record)}\n`, 'utf8'); await file.sync(); }
+  finally { await file.close(); }
+  try { await rename(temporary, target); }
+  catch (error) { await unlink(temporary).catch(() => {}); throw error; }
+  const entries = await readdir(deliveryOutbox, { withFileTypes: true });
+  const records = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^[0-9a-f-]{36}\.json$/i.test(entry.name)) continue;
+    const path = join(deliveryOutbox, entry.name);
+    const info = await stat(path).catch(() => null);
+    if (info) records.push({ path, mtimeMs: info.mtimeMs });
+  }
+  records.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const old of records.slice(200)) await unlink(old.path).catch(() => {});
+}
+
+async function submitDeliveryFailure(record) {
+  const response = await fetch(`${base}/analysis-delivery-failures`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.SOLARMINER_INTELLIGENCE_TOKEN}`,
+      'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ id: record.id, topic_id: record.topic_id,
+      scheduled_for_utc: record.scheduled_for_utc, attempted_at: record.attempted_at,
+      request_sha256: record.request_sha256, submitted_payload: record.submitted_payload,
+      gateway_http_status: record.gateway_http_status, gateway_response: record.gateway_response,
+      error_code: record.error_code }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw new Error(`analysis_delivery_diagnostic_failed_${response.status}`);
+  return response.json();
+}
+
+async function flushDeliveryOutbox() {
+  const entries = await readdir(deliveryOutbox, { withFileTypes: true }).catch(error => {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  });
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^[0-9a-f-]{36}\.json$/i.test(entry.name)) continue;
+    const file = join(deliveryOutbox, entry.name);
+    try {
+      const record = JSON.parse(await readFile(file, 'utf8'));
+      if (record.delivery_status === 'accepted') { await unlink(file).catch(() => {}); continue; }
+      await submitDeliveryFailure(record);
+      await unlink(file).catch(() => {});
+    } catch (error) {
+      console.error(`scheduled_analysis_delivery_outbox_retry_failed:${String(error?.message || 'unknown').slice(0, 80)}`);
+    }
+  }
+}
+// END report-delivery-outbox
 async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {}) {
   let payload;
   let baseCommit = '';
@@ -987,19 +1057,66 @@ async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {
       report_text: `A avaliação agendada não foi concluída. Motivo registado: ${reason}.`, findings: [],
       status: ['analysis_busy', 'analysis_schedule_missed'].includes(reason) ? 'skipped' : 'failed', error_code: reason };
   }
-  const response = await fetch(`${base}/analyses`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${process.env.SOLARMINER_INTELLIGENCE_TOKEN}`,
-      'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ topic_id: topic.id, scheduled_for_utc: scheduledFor.toISOString(),
-      ...payload, base_commit: baseCommit }),
-    signal: AbortSignal.timeout(35000),
-  });
-  if (!response.ok) throw new Error(`analysis_store_failed_${response.status}`);
-  return response.json();
+  const scheduledForText = scheduledFor.toISOString();
+  const id = scheduledDeliveryId(topic.id, scheduledForText);
+  const submittedPayload = JSON.stringify({ topic_id: topic.id, scheduled_for_utc: scheduledForText,
+    ...payload, base_commit: baseCommit });
+  const record = { id, topic_id: topic.id, scheduled_for_utc: scheduledForText,
+    attempted_at: new Date().toISOString(), request_sha256: createHash('sha256').update(submittedPayload).digest('hex'),
+    submitted_payload: submittedPayload, gateway_http_status: null,
+    gateway_response: 'The report request was sent; the Gateway outcome is not yet confirmed.',
+    error_code: 'delivery_outcome_unknown',
+    delivery_status: 'sending' };
+  await persistDeliveryRecord(record);
+  let response;
+  try {
+    response = await fetch(`${base}/analyses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.SOLARMINER_INTELLIGENCE_TOKEN}`,
+        'Content-Type': 'application/json', Accept: 'application/json' },
+      body: submittedPayload, signal: AbortSignal.timeout(35000),
+    });
+  } catch (error) {
+    record.error_code = sanitizeSdkError(error).name || 'gateway_transport_failed';
+    record.gateway_response = sanitizeSdkError(error).message.slice(0, 4000);
+    record.delivery_status = 'transport_failed';
+    await persistDeliveryRecord(record);
+    try {
+      const saved = await submitDeliveryFailure(record);
+      record.delivery_status = 'recorded';
+      record.delivery_diagnostic_id = saved.delivery_id;
+      await persistDeliveryRecord(record);
+      await unlink(join(deliveryOutbox, `${id}.json`)).catch(() => {});
+      return { status: 'failed', delivery_failure_recorded: true, delivery_id: saved.delivery_id };
+    } catch (diagnosticError) {
+      console.error(`scheduled_analysis_delivery_not_confirmed:${topic.id}:${String(diagnosticError?.message || 'unknown').slice(0, 80)}`);
+      throw new Error('analysis_store_transport_failed');
+    }
+  }
+  const responseText = await response.text().catch(() => '');
+  if (!response.ok) {
+    record.gateway_http_status = response.status;
+    record.gateway_response = responseText.slice(0, 4000);
+    record.error_code = `gateway_rejected_${response.status}`;
+    record.delivery_status = 'rejected';
+    await persistDeliveryRecord(record);
+    try {
+      const saved = await submitDeliveryFailure(record);
+      await unlink(join(deliveryOutbox, `${id}.json`)).catch(() => {});
+      return { status: 'failed', delivery_failure_recorded: true, delivery_id: saved.delivery_id };
+    } catch (error) {
+      console.error(`scheduled_analysis_delivery_not_confirmed:${topic.id}:${String(error?.message || 'unknown').slice(0, 80)}`);
+      throw new Error(`analysis_store_failed_${response.status}`);
+    }
+  }
+  record.delivery_status = 'accepted';
+  await persistDeliveryRecord(record);
+  await unlink(join(deliveryOutbox, `${id}.json`)).catch(() => {});
+  return responseText ? JSON.parse(responseText) : { status: 'accepted' };
 }
 
 async function runDueAnalysisSlot(now = new Date()) {
+  await flushDeliveryOutbox().catch(error => console.error(`scheduled_analysis_outbox_failed:${String(error?.message || 'unknown').slice(0, 80)}`));
   scheduledAnalysisStatus.state = 'checking';
   scheduledAnalysisStatus.last_check_at = now.toISOString();
   scheduledAnalysisStatus.last_error_code = null;

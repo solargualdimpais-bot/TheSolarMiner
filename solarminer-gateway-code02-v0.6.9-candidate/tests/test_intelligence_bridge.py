@@ -71,6 +71,101 @@ def test_intelligence_service_identity_is_read_only_and_revocable(client):
     assert "intelligence.service_token.revoke" in audit_actions
 
 
+def test_scheduled_report_delivery_failure_is_visible_with_submitted_payload(client, monkeypatch):
+    owner = _owner(client)
+    token = client.post("/api/v1/intelligence/service-tokens", headers=owner,
+                        json={"label": "delivery diagnostics"}).json()["token"]
+    service = {"Authorization": f"Bearer {token}"}
+    private_reports = []
+    monkeypatch.setattr(gateway.error_reporting, "publish_intelligence_analysis",
+                        lambda **kwargs: private_reports.append(kwargs) or
+                        "https://github.com/solargualdimpais-bot/TheSolarMiner-Diagnostics/issues/71")
+
+    malformed_report = "Interpretação antes do JSON incompleto {\"findings\":"
+    stored = client.post("/api/v1/intelligence/analyses", headers=service, json={
+        "topic_id": "readings", "scheduled_for_utc": "2026-01-01T00:05:00+00:00",
+        "title": "Qualidade e continuidade das leituras", "summary": "Resposta inválida registada.",
+        "report_text": malformed_report, "status": "failed", "error_code": "analysis_response_invalid",
+        "findings": [],
+    })
+    assert stored.status_code == 201, stored.text
+    listed = client.get("/api/v1/intelligence/analyses", headers=owner)
+    assert listed.status_code == 200
+    assert listed.json()["analyses"][0]["report_text"] == malformed_report
+
+    delivery_id = str(uuid.uuid4())
+    submitted = json.dumps({"report_text": malformed_report, "status": "failed"})
+    failed_delivery = client.post("/api/v1/intelligence/analysis-delivery-failures", headers=service, json={
+        "id": delivery_id, "topic_id": "readings", "scheduled_for_utc": "2026-01-02T00:05:00+00:00",
+        "attempted_at": "2026-01-02T00:06:00+00:00", "request_sha256": "a" * 64,
+        "submitted_payload": submitted, "gateway_http_status": 422,
+        "gateway_response": "scheduled_time_must_match_topic_utc_slot", "error_code": "gateway_rejected_422",
+    })
+    assert failed_delivery.status_code == 201, failed_delivery.text
+    assert failed_delivery.json()["github_sync_status"] == "recorded"
+    assert malformed_report in private_reports[0]["report"]
+    listed = client.get("/api/v1/intelligence/analyses", headers=owner)
+    failure = listed.json()["delivery_failures"][0]
+    assert failure["id"] == delivery_id
+    assert failure["gateway_http_status"] == 422
+    assert json.loads(failure["submitted_payload"])["report_text"] == malformed_report
+    assert failure["github_url"].endswith("/issues/71")
+    assert len(private_reports) == 2
+    duplicate = client.post("/api/v1/intelligence/analysis-delivery-failures", headers=service, json={
+        "id": delivery_id, "topic_id": "readings", "scheduled_for_utc": "2026-01-02T00:05:00+00:00",
+        "attempted_at": "2026-01-02T00:06:00+00:00", "request_sha256": "a" * 64,
+        "submitted_payload": submitted, "gateway_http_status": 422,
+        "gateway_response": "scheduled_time_must_match_topic_utc_slot", "error_code": "gateway_rejected_422",
+    })
+    assert duplicate.status_code == 201
+    assert len(private_reports) == 2, "idempotent delivery retries must not create duplicate GitHub issues"
+
+
+def test_delivery_failure_keeps_large_request_body_and_redacts_secrets(client, monkeypatch):
+    owner = _owner(client)
+    token = client.post("/api/v1/intelligence/service-tokens", headers=owner,
+                        json={"label": "large delivery diagnostics"}).json()["token"]
+    service = {"Authorization": f"Bearer {token}"}
+    monkeypatch.setattr(gateway.error_reporting, "publish_intelligence_analysis", lambda **kwargs: None)
+    original_report = "observed-" * 3000
+    submitted = json.dumps({"report_text": original_report, "token": "sk-" + "x" * 36})
+    response = client.post("/api/v1/intelligence/analysis-delivery-failures", headers=service, json={
+        "id": str(uuid.uuid4()), "topic_id": "readings", "scheduled_for_utc": "2026-01-04T00:05:00+00:00",
+        "attempted_at": "2026-01-04T00:06:00+00:00", "request_sha256": "c" * 64,
+        "submitted_payload": submitted, "gateway_http_status": 422,
+        "gateway_response": "schema validation failed", "error_code": "gateway_rejected_422",
+    })
+    assert response.status_code == 201, response.text
+    delivery = client.get("/api/v1/intelligence/analyses", headers=owner).json()["delivery_failures"][0]
+    body = json.loads(delivery["submitted_payload"])
+    assert body["report_text"] == original_report
+    assert body["token"] == "[REDACTED_OPENAI_KEY]"
+    assert len(delivery["submitted_payload"]) > 20000
+
+
+def test_delivery_failure_reconciles_when_gateway_already_stored_the_run(client):
+    owner = _owner(client)
+    token = client.post("/api/v1/intelligence/service-tokens", headers=owner,
+                        json={"label": "delivery reconciliation"}).json()["token"]
+    run_id = str(uuid.uuid4())
+    slot = "2026-01-03T00:05:00+00:00"
+    with gateway.db() as conn:
+        conn.execute("INSERT INTO intelligence_analysis_runs(id,topic_id,scheduled_for_utc,created_at,status,title,summary,findings_json,report_text,base_commit,error_code) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                     (run_id, "readings", slot, gateway.utcnow(), "no_findings", "Readings", "No findings", "[]", "Report", "", ""))
+    response = client.post("/api/v1/intelligence/analysis-delivery-failures",
+                           headers={"Authorization": f"Bearer {token}"}, json={
+        "id": str(uuid.uuid4()), "topic_id": "readings", "scheduled_for_utc": slot,
+        "attempted_at": "2026-01-03T00:06:00+00:00", "request_sha256": "b" * 64,
+        "submitted_payload": "{\"report_text\":\"Report\"}", "gateway_http_status": None,
+        "gateway_response": "connection closed after response", "error_code": "unknown_delivery_outcome",
+    })
+    assert response.status_code == 201, response.text
+    assert response.json() == {"status": "already_recorded", "delivery_id": response.json()["delivery_id"], "run_id": run_id}
+    with gateway.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM intelligence_analysis_delivery_failures").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize(("method", "path", "payload"), [
     ("post", "/api/v1/integrations/tuya/switch", {"device_id": "breaker-1", "on": True}),
     ("post", "/api/v1/integrations/shelly/relay-1/switch", {"on": True}),
@@ -939,6 +1034,67 @@ def test_intelligence_ask_enforces_persistent_hourly_cost_limit(client):
         audit = conn.execute("SELECT outcome,details_json FROM audit WHERE action='intelligence.ask' ORDER BY id DESC LIMIT 1").fetchone()
     assert audit[0] == "rate_limited"
     assert json.loads(audit[1])["limit"] == 30
+
+
+def test_report_rejection_is_persisted_and_visible_with_exact_sanitized_request(client, monkeypatch):
+    owner = _owner(client)
+    token = client.post("/api/v1/intelligence/service-tokens", headers=owner,
+                        json={"label": "delivery diagnostics"}).json()["token"]
+    service = {"Authorization": f"Bearer {token}"}
+    private_reports = []
+    monkeypatch.setattr(gateway.error_reporting, "publish_intelligence_analysis",
+                        lambda **kwargs: private_reports.append(kwargs) or
+                        "https://github.com/solargualdimpais-bot/TheSolarMiner-Diagnostics/issues/71")
+    report_text = "Texto original do Intelligence com JSON incompleto {\\\"findings\\\":"
+    normal = client.post("/api/v1/intelligence/analyses", headers=service, json={
+        "topic_id": "readings", "scheduled_for_utc": "2026-01-01T00:05:00+00:00",
+        "title": "Qualidade e continuidade das leituras", "summary": "Resposta sem formato válido.",
+        "report_text": report_text, "status": "failed", "error_code": "analysis_response_invalid",
+        "findings": [],
+    })
+    assert normal.status_code == 201, normal.text
+    assert client.get("/api/v1/intelligence/analyses", headers=owner).json()["analyses"][0]["report_text"] == report_text
+
+    delivery_id = str(uuid.uuid4())
+    submitted = json.dumps({"report_text": report_text, "status": "failed"})
+    response = client.post("/api/v1/intelligence/analysis-delivery-failures", headers=service, json={
+        "id": delivery_id, "topic_id": "readings", "scheduled_for_utc": "2026-01-02T00:05:00+00:00",
+        "attempted_at": "2026-01-02T00:06:00+00:00", "request_sha256": "a" * 64,
+        "submitted_payload": submitted, "gateway_http_status": 422,
+        "gateway_response": "scheduled_time_must_match_topic_utc_slot", "error_code": "gateway_rejected_422",
+    })
+    assert response.status_code == 201, response.text
+    assert response.json()["github_sync_status"] == "recorded"
+    assert report_text in private_reports[0]["report"]
+    visible = client.get("/api/v1/intelligence/analyses", headers=owner).json()["delivery_failures"][0]
+    assert visible["id"] == delivery_id
+    assert visible["gateway_http_status"] == 422
+    assert json.loads(visible["submitted_payload"])["report_text"] == report_text
+    assert visible["github_url"].endswith("/issues/71")
+
+
+def test_delivery_failure_reconciles_if_gateway_committed_before_response_was_lost(client):
+    owner = _owner(client)
+    token = client.post("/api/v1/intelligence/service-tokens", headers=owner,
+                        json={"label": "delivery reconciliation"}).json()["token"]
+    run_id = str(uuid.uuid4())
+    slot = "2026-01-03T00:05:00+00:00"
+    with gateway.db() as conn:
+        conn.execute("INSERT INTO intelligence_analysis_runs(id,topic_id,scheduled_for_utc,created_at,status,title,summary,findings_json,report_text,base_commit,error_code) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                     (run_id, "readings", slot, gateway.utcnow(), "no_findings", "Readings", "No findings", "[]", "Report", "", ""))
+    response = client.post("/api/v1/intelligence/analysis-delivery-failures",
+                           headers={"Authorization": f"Bearer {token}"}, json={
+        "id": str(uuid.uuid4()), "topic_id": "readings", "scheduled_for_utc": slot,
+        "attempted_at": "2026-01-03T00:06:00+00:00", "request_sha256": "b" * 64,
+        "submitted_payload": "{\"report_text\":\"Report\"}", "gateway_http_status": None,
+        "gateway_response": "connection closed after response", "error_code": "unknown_delivery_outcome",
+    })
+    assert response.status_code == 201, response.text
+    assert response.json()["status"] == "already_recorded"
+    assert response.json()["run_id"] == run_id
+    with gateway.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM intelligence_analysis_delivery_failures").fetchone()[0] == 0
 
 
 def _insert_selected_analysis_proposal(proposal_id, base_commit):

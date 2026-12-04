@@ -52,7 +52,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 from . import connectors as connector_manager
 from . import energy_registry
@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.301"
+PACKAGE_VERSION = "0.6.302"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -273,6 +273,13 @@ CREATE TABLE IF NOT EXISTS intelligence_reviews(
  review_kind TEXT NOT NULL CHECK(review_kind IN ('daily_engine_review')),
  report_text TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'scheduled_openclaude'
 );
+CREATE TABLE IF NOT EXISTS intelligence_analysis_delivery_failures(
+ id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, scheduled_for_utc TEXT NOT NULL, attempted_at TEXT NOT NULL,
+ request_sha256 TEXT NOT NULL, submitted_payload TEXT NOT NULL, gateway_http_status INTEGER,
+ gateway_response TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', github_url TEXT NOT NULL DEFAULT '',
+ github_sync_status TEXT NOT NULL DEFAULT 'pending'
+);
+CREATE INDEX IF NOT EXISTS idx_intelligence_delivery_failures_attempted ON intelligence_analysis_delivery_failures(attempted_at DESC);
 CREATE TABLE IF NOT EXISTS intelligence_analysis_settings(
  topic_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)), updated_at TEXT NOT NULL
 );
@@ -542,12 +549,16 @@ def normalize_mac(value: str) -> str:
 
 
 def local_arp_entries(path: Path = Path("/proc/net/arp")) -> dict[str, str]:
-    """Return private LAN IPs indexed by MAC from the kernel neighbour cache."""
-    entries: dict[str, str] = {}
+    """Return only unambiguous private LAN IPs indexed by MAC.
+
+    Proxy ARP/extenders can expose one MAC for multiple IPs. Never let a
+    last-wins dictionary silently select one of those addresses.
+    """
+    candidates: dict[str, set[str]] = {}
     try:
         lines = path.read_text(encoding="ascii", errors="ignore").splitlines()[1:]
     except OSError:
-        return entries
+        return {}
     for line in lines:
         fields = line.split()
         if len(fields) < 6 or fields[2] != "0x2":
@@ -557,8 +568,8 @@ def local_arp_entries(path: Path = Path("/proc/net/arp")) -> dict[str, str]:
             mac = normalize_mac(fields[3])
         except (ValueError, HTTPException):
             continue
-        entries[mac] = ip
-    return entries
+        candidates.setdefault(mac, set()).add(ip)
+    return {mac: next(iter(ips)) for mac, ips in candidates.items() if len(ips) == 1}
 
 
 def _inventory_mac(value: Any) -> str:
@@ -3059,6 +3070,19 @@ class IntelligenceAnalysisCreate(BaseModel):
     findings: list[IntelligenceFindingCreate] = Field(default_factory=list, max_length=12)
 
 
+class IntelligenceAnalysisDeliveryFailureCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: StrictStr = Field(pattern=r"^[0-9a-f-]{36}$")
+    topic_id: StrictStr = Field(min_length=1, max_length=80)
+    scheduled_for_utc: StrictStr = Field(min_length=1, max_length=40)
+    attempted_at: StrictStr = Field(min_length=20, max_length=40)
+    request_sha256: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+    submitted_payload: StrictStr = Field(min_length=1, max_length=80000)
+    gateway_http_status: StrictInt | None = Field(default=None, ge=100, le=599)
+    gateway_response: StrictStr = Field(default="", max_length=4000)
+    error_code: StrictStr = Field(default="", max_length=80, pattern=r"^[A-Za-z0-9_.:-]*$")
+
+
 class IntelligenceProposalDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     decision: Literal["selected", "rejected"]
@@ -3688,11 +3712,15 @@ def intelligence_github_reports(
 
 
 def _intelligence_redact_report(value: str) -> str:
+    return _intelligence_redact_text(value, 20000)
+
+
+def _intelligence_redact_text(value: str, max_chars: int) -> str:
     value = re.sub(r"\bsk-[A-Za-z0-9_-]{20,}\b", "[REDACTED_OPENAI_KEY]", value)
     value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{20,}", "Bearer [REDACTED]", value)
     value = re.sub(r"(?i)(api[_ -]?key|password|passwd|secret|token)\s*[:=]\s*[^\s,;]+",
                    r"\1=[REDACTED]", value)
-    return value[:20000]
+    return value[:max_chars]
 
 
 def _owner_intelligence_session(conn: sqlite3.Connection, session: dict[str, Any]) -> dict[str, Any]:
@@ -3748,7 +3776,9 @@ def intelligence_analysis_schedule(
     with db() as conn:
         rows = conn.execute("SELECT topic_id,enabled FROM intelligence_analysis_settings").fetchall()
         recorded = conn.execute("SELECT topic_id,scheduled_for_utc FROM intelligence_analysis_runs "
-                                "WHERE scheduled_for_utc>=? ORDER BY scheduled_for_utc", (day_start,)).fetchall()
+                                "WHERE scheduled_for_utc>=? UNION SELECT topic_id,scheduled_for_utc "
+                                "FROM intelligence_analysis_delivery_failures WHERE scheduled_for_utc>=? "
+                                "ORDER BY scheduled_for_utc", (day_start, day_start)).fetchall()
         audit(conn, None, "intelligence.analysis_schedule.read", identity["service_id"], "success",
               {"label": identity["label"]})
     enabled = {row["topic_id"]: bool(row["enabled"]) for row in rows}
@@ -3894,6 +3924,66 @@ def intelligence_analysis_create(
             "github_sync_status": github_sync_status, "github_url": github_url}
 
 
+@app.post("/api/v1/intelligence/analysis-delivery-failures", status_code=201)
+def intelligence_analysis_delivery_failure(
+    payload: IntelligenceAnalysisDeliveryFailureCreate,
+    identity: dict[str, str] = Depends(_intelligence_service_identity),
+) -> dict[str, Any]:
+    """Keep the submitted report and Gateway rejection when normal report validation fails."""
+    report_body = _intelligence_redact_text(payload.submitted_payload, 80000)
+    gateway_body = _intelligence_redact_report(payload.gateway_response)
+    created = utcnow()
+    with db() as conn:
+        existing_run = conn.execute("SELECT id FROM intelligence_analysis_runs WHERE topic_id=? AND scheduled_for_utc=?",
+                                    (payload.topic_id, payload.scheduled_for_utc)).fetchone()
+        if existing_run:
+            audit(conn, None, "intelligence.analysis.delivery_reconciled", identity["service_id"], "already_recorded",
+                  {"delivery_id": payload.id, "run_id": existing_run["id"], "request_sha256": payload.request_sha256})
+            return {"status": "already_recorded", "delivery_id": payload.id, "run_id": existing_run["id"]}
+        conn.execute("INSERT OR IGNORE INTO intelligence_analysis_delivery_failures "
+                     "(id,topic_id,scheduled_for_utc,attempted_at,request_sha256,submitted_payload,gateway_http_status,gateway_response,error_code) "
+                     "VALUES(?,?,?,?,?,?,?,?,?)",
+                     (payload.id, payload.topic_id, payload.scheduled_for_utc, payload.attempted_at,
+                      payload.request_sha256, report_body, payload.gateway_http_status, gateway_body, payload.error_code))
+        claim = conn.execute("UPDATE intelligence_analysis_delivery_failures SET github_sync_status='sending' "
+                             "WHERE id=? AND github_sync_status IN ('pending','failed')", (payload.id,))
+        row = conn.execute("SELECT id,github_url,github_sync_status FROM intelligence_analysis_delivery_failures WHERE id=?",
+                           (payload.id,)).fetchone()
+        conn.execute("DELETE FROM intelligence_analysis_delivery_failures WHERE id NOT IN "
+                     "(SELECT id FROM intelligence_analysis_delivery_failures ORDER BY attempted_at DESC LIMIT 200)")
+        audit(conn, None, "intelligence.analysis.delivery_failure", identity["service_id"], "recorded",
+              {"delivery_id": payload.id, "topic_id": payload.topic_id,
+               "http_status": payload.gateway_http_status, "request_sha256": payload.request_sha256})
+    github_url = row["github_url"] if row else ""
+    github_sync_status = row["github_sync_status"] if row else "failed"
+    if row and claim.rowcount == 1:
+        try:
+            try:
+                submitted = json.loads(report_body)
+                report_text = submitted.get("report_text", report_body) if isinstance(submitted, dict) else report_body
+            except json.JSONDecodeError:
+                report_text = report_body
+            report = (f"Delivery diagnostic: HTTP {payload.gateway_http_status or 'sem resposta'}; "
+                      f"reason={payload.error_code or 'gateway_rejected_report'}; "
+                      f"sha256={payload.request_sha256}.\n\nGateway response:\n{gateway_body[:2000]}\n\n"
+                      f"Submitted report:\n{report_text}")
+            github_url = error_reporting.publish_intelligence_analysis(
+                run_id=payload.id, topic=f"Entrega rejeitada · {payload.topic_id}",
+                scheduled_at=payload.scheduled_for_utc, report=report, proposals=[], base_commit="") or ""
+            github_sync_status = "recorded" if github_url else "not_configured"
+        except (OSError, ValueError, RuntimeError, TimeoutError, json.JSONDecodeError, HTTPError, URLError) as exc:
+            github_sync_status = "failed"
+            LOG.warning("Intelligence delivery GitHub sync failed reason=%s", type(exc).__name__)
+        with db() as conn:
+            conn.execute("UPDATE intelligence_analysis_delivery_failures SET github_url=?,github_sync_status=? WHERE id=?",
+                         (github_url, github_sync_status, payload.id))
+            audit(conn, None, "intelligence.analysis.delivery_github_sync", identity["service_id"], github_sync_status,
+                  {"delivery_id": payload.id, "topic_id": payload.topic_id})
+    return {"status": "recorded", "delivery_id": payload.id, "created_at": created,
+            "request_sha256": payload.request_sha256, "github_sync_status": github_sync_status,
+            "github_url": github_url}
+
+
 @app.get("/api/v1/intelligence/analyses")
 def intelligence_analysis_list(
     limit: int = 30,
@@ -3905,6 +3995,8 @@ def intelligence_analysis_list(
         _owner_intelligence_session(conn, session)
         rows = conn.execute("SELECT * FROM intelligence_analysis_runs ORDER BY scheduled_for_utc DESC,id DESC LIMIT ?",
                             (limit,)).fetchall()
+        delivery_rows = conn.execute("SELECT * FROM intelligence_analysis_delivery_failures "
+                                     "ORDER BY attempted_at DESC LIMIT ?", (min(limit, 30),)).fetchall()
         run_ids = [row["id"] for row in rows]
         proposals = []
         if run_ids:
@@ -3926,7 +4018,12 @@ def intelligence_analysis_list(
         item["topic_title"] = INTELLIGENCE_ANALYSIS_TOPICS.get(item["topic_id"], (item["topic_id"], ""))[0]
         item["findings"] = by_run.get(item["id"], [])
         analyses.append(item)
-    return {"analyses": analyses, "count": len(analyses)}
+    deliveries = []
+    for row in delivery_rows:
+        item = dict(row)
+        item["topic_title"] = INTELLIGENCE_ANALYSIS_TOPICS.get(item["topic_id"], (item["topic_id"], ""))[0]
+        deliveries.append(item)
+    return {"analyses": analyses, "delivery_failures": deliveries, "count": len(analyses)}
 
 
 @app.patch("/api/v1/intelligence/proposals/{proposal_id}/decision")
@@ -6277,6 +6374,16 @@ def tuya_lan_discovery(session: dict[str, Any] = Depends(require_permission("man
             for device in devices:
                 found = discovered_by_id.get(device["device_id"])
                 matched_by = "device_id"
+                saved_mac = ""
+                try:
+                    saved_mac = normalize_mac(str(device.get("local_mac") or "")) if device.get("local_mac") else ""
+                except HTTPException:
+                    saved_mac = ""
+                # The device ID may be reported by a scan through an extender.
+                # Do not replace a configured hardware identity or bind its IP
+                # to a different MAC observed on that address.
+                if found and saved_mac and found.get("mac") and found["mac"] != saved_mac:
+                    found = None
                 if not found and device.get("local_mac"):
                     try:
                         mac = normalize_mac(str(device["local_mac"]))
@@ -6289,7 +6396,7 @@ def tuya_lan_discovery(session: dict[str, Any] = Depends(require_permission("man
                 if not found:
                     continue
                 device["local_ip"] = found["ip"]
-                device["local_mac"] = found.get("mac") or device.get("local_mac", "")
+                device["local_mac"] = saved_mac or found.get("mac") or device.get("local_mac", "")
                 try:
                     version = str(found.get("version") or "")
                     if version in {"3.1", "3.2", "3.3", "3.4", "3.5"}:

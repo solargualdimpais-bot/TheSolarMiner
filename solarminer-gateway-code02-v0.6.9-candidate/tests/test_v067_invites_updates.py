@@ -1266,6 +1266,43 @@ def test_tuya_lan_discovery_can_match_manual_mac_from_neighbor_cache(client, mon
     assert result["devices"][0]["matched_by"] == "mac"
 
 
+def test_local_arp_entries_omits_mac_seen_at_multiple_ips(tmp_path):
+    arp_file = tmp_path / "arp"
+    arp_file.write_text(
+        "IP address HW type Flags HW address Mask Device\n"
+        "192.168.1.77 0x1 0x2 aa:bb:cc:dd:ee:77 * wlan0\n"
+        "192.168.1.78 0x1 0x2 aa:bb:cc:dd:ee:77 * wlan0\n"
+        "192.168.1.79 0x1 0x2 aa:bb:cc:dd:ee:79 * wlan0\n",
+        encoding="ascii",
+    )
+
+    assert gateway.local_arp_entries(arp_file) == {"AA:BB:CC:DD:EE:79": "192.168.1.79"}
+
+
+def test_tuya_discovery_does_not_replace_saved_mac_with_router_mac(client, monkeypatch, tmp_path):
+    headers = {"Authorization": f"Bearer {owner_session(client)}"}
+    monkeypatch.setattr(gateway.hardware_integrations, "_data_dir", lambda: tmp_path)
+    gateway.hardware_integrations.save_config({"tuya": {"devices": [
+        {"device_id": "stable-tuya-id", "name": "Relay", "local_key": "private-key-123",
+         "local_mac": "AA:BB:CC:DD:EE:77"},
+    ]}})
+
+    class Scanner:
+        @staticmethod
+        def deviceScan(**kwargs):
+            return {"stable-tuya-id": {"gwId": "stable-tuya-id", "ip": "192.168.1.2",
+                                        "version": "3.4", "mac": "AA:BB:CC:DD:EE:01"}}
+
+    monkeypatch.setattr(gateway.hardware_integrations, "tinytuya", Scanner)
+    response = client.post("/api/v1/integrations/tuya/lan-discovery", headers=headers, json={})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["matched_count"] == 0
+    saved = gateway.hardware_integrations.load_config()["tuya"]["devices"][0]
+    assert saved["local_mac"] == "AA:BB:CC:DD:EE:77"
+    assert "local_ip" not in saved
+
+
 def test_tuya_lan_discovery_falls_back_to_neighbor_cache_when_broadcast_scan_fails(client, monkeypatch, tmp_path):
     headers = {"Authorization": f"Bearer {owner_session(client)}"}
     monkeypatch.setattr(gateway.hardware_integrations, "_data_dir", lambda: tmp_path)

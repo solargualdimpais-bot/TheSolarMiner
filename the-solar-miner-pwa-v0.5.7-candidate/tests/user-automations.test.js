@@ -134,7 +134,7 @@ test("status-device selector filters favorites, configured divisions, then all d
 });
 
 test("static cache is versioned for the current Owner admin release", () => {
-  assert.match(worker, /the-solar-miner-static-v0\.5\.222-intelligence-status/);
+  assert.match(worker, /the-solar-miner-static-v0\.5\.223-intelligence-delivery-audit/);
 });
 
 test("Agenda trigger opens navigable time, sunrise, sunset, and repeat controls without a city selector", () => {
