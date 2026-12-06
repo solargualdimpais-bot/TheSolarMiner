@@ -21,6 +21,16 @@ test("automation actions can be added in order, including delay and other-rule a
   assert.match(engine, /evaluation_interval_seconds": 1/);
 });
 
+test("automation editor can build a persisted if/then/else block from a known local condition", () => {
+  for (const text of ["Executar ações conforme uma condição", "if-condition-confirm", "if-branch:then",
+    "if-branch:else", "if-save", "automationActionPayload", "userAutomationIfDraft"])
+    assert.ok(pwa.includes(text), `missing ${text}`);
+  assert.match(schema, /MAX_ACTION_DEPTH\s*=\s*4/);
+  assert.match(schema, /def resolve_action_plan\(/);
+  assert.match(engine, /pending_action_branches/);
+  assert.match(engine, /conditional_branches/);
+});
+
 test("manual actions are saved and dispatched through the Gateway runner", () => {
   for (const text of ["type:\"manual\"", "data-user-auto=\"run\"", "runGatewayUserAutomation", "automation_manual_trigger_exclusive", "/run"]) {
     assert.ok(`${pwa} ${engine} ${schema}`.includes(text), `missing ${text}`);

@@ -15,6 +15,9 @@ MAX_HISTORY = 1000
 MAX_NAME = 100
 MAX_FOR_SECONDS = 86400
 MAX_ACTIONS = 256
+MAX_ACTION_DEPTH = 4
+MAX_CONDITION_DEPTH = 6
+MAX_CONDITION_NODES = 64
 OPERATORS = {"eq", "ne", "gt", "gte", "lt", "lte"}
 
 SCHEMA = """
@@ -107,25 +110,88 @@ def validate_rule(payload: Any) -> dict[str, Any]:
     else:
         raise ValueError("automation_trigger_type_unsupported")
 
-    normalized_actions = []
-    for action in actions:
+    action_budget = [0]
+    normalized_actions = [_validate_action(action, 0, action_budget) for action in actions]
+    # Conditions are gates evaluated after a starter fires. Older code merged
+    # them into the trigger list when callers omitted ``triggers``.
+    triggers = supplied_triggers if supplied_triggers is not None else [trigger]
+    if not isinstance(triggers, list) or not triggers or len(triggers) > 32:
+        raise ValueError("automation_triggers_invalid")
+    normalized_triggers = []
+    for candidate in triggers:
+        if not isinstance(candidate, dict): raise ValueError("automation_triggers_invalid")
+        if candidate == trigger: normalized_triggers.append(trigger); continue
+        normalized_triggers.append(_validate_trigger(candidate))
+    if not normalized_triggers or normalized_triggers[0] != trigger:
+        raise ValueError("automation_primary_trigger_mismatch")
+    if any(item.get("type") == "manual" for item in normalized_triggers) and normalized_triggers != [{"type": "manual"}]:
+        raise ValueError("automation_manual_trigger_exclusive")
+    trigger_mode = payload.get("trigger_mode", "any")
+    if trigger_mode not in {"all", "any"}: raise ValueError("automation_trigger_mode_invalid")
+    conditions = payload.get("conditions", [])
+    if not isinstance(conditions, list) or len(conditions) > 32:
+        raise ValueError("automation_conditions_invalid")
+    condition_budget = [0]
+    normalized_conditions = [_validate_condition(item, 0, condition_budget) for item in conditions]
+    condition_mode = payload.get("condition_mode", "all")
+    if condition_mode not in {"all", "any"}: raise ValueError("automation_condition_mode_invalid")
+    validity = payload.get("validity", {"window": "all_day", "conditions": [], "condition_mode": "all"})
+    if not isinstance(validity, dict) or set(validity) - {"window", "start", "end", "conditions", "condition_mode"}:
+        raise ValueError("automation_validity_invalid")
+    window = validity.get("window", "all_day")
+    if window not in {"all_day", "day", "night", "custom"}:
+        raise ValueError("automation_validity_window_invalid")
+    start, end = validity.get("start"), validity.get("end")
+    if window == "custom" and any(not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) for value in (start, end)):
+        raise ValueError("automation_validity_custom_invalid")
+    validity_conditions = validity.get("conditions", [])
+    if not isinstance(validity_conditions, list) or len(validity_conditions) > 32:
+        raise ValueError("automation_validity_conditions_invalid")
+    validity_mode = validity.get("condition_mode", "all")
+    if validity_mode not in {"all", "any"}: raise ValueError("automation_validity_mode_invalid")
+    normalized_validity_conditions = [_validate_condition(item, 0, condition_budget) for item in validity_conditions]
+    validity = {"window": window, "conditions": normalized_validity_conditions,
+                "condition_mode": validity_mode}
+    if window == "custom": validity.update({"start": start, "end": end})
+    if not isinstance(payload.get("enabled", False), bool):
+        raise ValueError("automation_enabled_invalid")
+    return {"name": name.strip(), "trigger": trigger, "triggers": normalized_triggers,
+            "trigger_mode": trigger_mode, "conditions": normalized_conditions,
+            "condition_mode": condition_mode, "validity": validity, "actions": normalized_actions,
+            "action": next((item for item in normalized_actions if item.get("type") != "delay"), normalized_actions[0]),
+            "enabled": bool(payload.get("enabled", False))}
+
+
+def _validate_action(action: Any, depth: int, budget: list[int]) -> dict[str, Any]:
+        budget[0] += 1
+        if budget[0] > MAX_ACTIONS or depth > MAX_ACTION_DEPTH:
+            raise ValueError("automation_action_complexity_exceeded")
         if not isinstance(action, dict):
             raise ValueError("automation_action_invalid")
+        if action.get("type") == "if":
+            if set(action) != {"type", "condition", "then", "else"}:
+                raise ValueError("automation_if_action_invalid")
+            condition = _validate_condition(action["condition"], 0, [0])
+            then_actions, else_actions = action.get("then"), action.get("else")
+            if (not isinstance(then_actions, list) or not then_actions or len(then_actions) > MAX_ACTIONS or
+                    not isinstance(else_actions, list) or len(else_actions) > MAX_ACTIONS):
+                raise ValueError("automation_if_action_invalid")
+            return {"type": "if", "condition": condition,
+                    "then": [_validate_action(item, depth + 1, budget) for item in then_actions],
+                    "else": [_validate_action(item, depth + 1, budget) for item in else_actions]}
         if action.get("type") == "delay":
             seconds = action.get("seconds")
             if set(action) != {"type", "seconds"} or isinstance(seconds, bool) or not isinstance(seconds, int) or not 1 <= seconds <= 86400:
                 raise ValueError("automation_delay_invalid")
-            normalized_actions.append({"type": "delay", "seconds": seconds})
-            continue
+            return {"type": "delay", "seconds": seconds}
         if action.get("type") == "automation":
             automation_id = action.get("automation_id")
             if (set(action) != {"type", "automation_id", "enabled"} or
                     not isinstance(automation_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", automation_id) or
                     not isinstance(action.get("enabled"), bool)):
                 raise ValueError("automation_rule_action_invalid")
-            normalized_actions.append({"type": "automation", "automation_id": automation_id,
-                                       "enabled": action["enabled"]})
-            continue
+            return {"type": "automation", "automation_id": automation_id,
+                    "enabled": action["enabled"]}
         target_kind = action.get("target_type")
         operation = action.get("operation")
         if target_kind == "tuya" and operation in {"switch", "toggle"}:
@@ -157,55 +223,7 @@ def validate_rule(payload: Any) -> dict[str, Any]:
                 raise ValueError("automation_shelly_action_invalid")
         else:
             raise ValueError("automation_action_unsupported")
-        normalized_actions.append(dict(action))
-    # Conditions are gates evaluated after a starter fires.  Older code merged
-    # them into the trigger list when callers omitted ``triggers``, changing
-    # AND/OR semantics and making condition-only rules behave unpredictably.
-    triggers = supplied_triggers if supplied_triggers is not None else [trigger]
-    if not isinstance(triggers, list) or not triggers or len(triggers) > 32:
-        raise ValueError("automation_triggers_invalid")
-    # Revalidate each trigger using the same strict rules while retaining the legacy field.
-    normalized_triggers = []
-    for candidate in triggers:
-        if not isinstance(candidate, dict): raise ValueError("automation_triggers_invalid")
-        if candidate == trigger: normalized_triggers.append(trigger); continue
-        normalized_triggers.append(_validate_trigger(candidate))
-    if not normalized_triggers or normalized_triggers[0] != trigger:
-        raise ValueError("automation_primary_trigger_mismatch")
-    if any(item.get("type") == "manual" for item in normalized_triggers) and normalized_triggers != [{"type": "manual"}]:
-        raise ValueError("automation_manual_trigger_exclusive")
-    trigger_mode = payload.get("trigger_mode", "any")
-    if trigger_mode not in {"all", "any"}: raise ValueError("automation_trigger_mode_invalid")
-    conditions = payload.get("conditions", [])
-    if not isinstance(conditions, list) or len(conditions) > 32:
-        raise ValueError("automation_conditions_invalid")
-    normalized_conditions = [_validate_condition(item) for item in conditions]
-    condition_mode = payload.get("condition_mode", "all")
-    if condition_mode not in {"all", "any"}: raise ValueError("automation_condition_mode_invalid")
-    validity = payload.get("validity", {"window": "all_day", "conditions": [], "condition_mode": "all"})
-    if not isinstance(validity, dict) or set(validity) - {"window", "start", "end", "conditions", "condition_mode"}:
-        raise ValueError("automation_validity_invalid")
-    window = validity.get("window", "all_day")
-    if window not in {"all_day", "day", "night", "custom"}:
-        raise ValueError("automation_validity_window_invalid")
-    start, end = validity.get("start"), validity.get("end")
-    if window == "custom" and any(not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) for value in (start, end)):
-        raise ValueError("automation_validity_custom_invalid")
-    validity_conditions = validity.get("conditions", [])
-    if not isinstance(validity_conditions, list) or len(validity_conditions) > 32:
-        raise ValueError("automation_validity_conditions_invalid")
-    validity_mode = validity.get("condition_mode", "all")
-    if validity_mode not in {"all", "any"}: raise ValueError("automation_validity_mode_invalid")
-    validity = {"window": window, "conditions": [_validate_condition(item) for item in validity_conditions],
-                "condition_mode": validity_mode}
-    if window == "custom": validity.update({"start": start, "end": end})
-    if not isinstance(payload.get("enabled", False), bool):
-        raise ValueError("automation_enabled_invalid")
-    return {"name": name.strip(), "trigger": trigger, "triggers": normalized_triggers,
-            "trigger_mode": trigger_mode, "conditions": normalized_conditions,
-            "condition_mode": condition_mode, "validity": validity, "actions": normalized_actions,
-            "action": next((item for item in normalized_actions if item.get("type") != "delay"), normalized_actions[0]),
-            "enabled": bool(payload.get("enabled", False))}
+        return dict(action)
 
 
 def _operator(actual: Any, operator: str, expected: Any) -> bool:
@@ -267,8 +285,25 @@ def _validate_trigger(trigger: Any) -> dict[str, Any]:
     raise ValueError("automation_trigger_type_unsupported")
 
 
-def _validate_condition(condition: Any) -> dict[str, Any]:
+def _validate_condition(condition: Any, depth: int = 0, budget: list[int] | None = None) -> dict[str, Any]:
+    if budget is None:
+        budget = [0]
+    budget[0] += 1
+    if depth > MAX_CONDITION_DEPTH or budget[0] > MAX_CONDITION_NODES:
+        raise ValueError("automation_condition_complexity_exceeded")
     if not isinstance(condition, dict): raise ValueError("automation_condition_invalid")
+    if condition.get("type") in {"and", "or"}:
+        if set(condition) != {"type", "conditions"}:
+            raise ValueError("automation_condition_group_invalid")
+        children = condition.get("conditions")
+        if not isinstance(children, list) or not 1 <= len(children) <= 16:
+            raise ValueError("automation_condition_group_invalid")
+        return {"type": condition["type"],
+                "conditions": [_validate_condition(item, depth + 1, budget) for item in children]}
+    if condition.get("type") == "not":
+        if set(condition) != {"type", "condition"}:
+            raise ValueError("automation_condition_group_invalid")
+        return {"type": "not", "condition": _validate_condition(condition["condition"], depth + 1, budget)}
     if condition.get("type") == "tuya_state":
         return _validate_trigger(condition)
     if condition.get("type") == "weather_state":
@@ -281,6 +316,18 @@ def _validate_condition(condition: Any) -> dict[str, Any]:
 
 
 def evaluate_condition(condition: dict[str, Any], telemetry: dict[str, Any], now: datetime) -> bool:
+    if condition.get("type") == "and":
+        children = condition.get("conditions")
+        return isinstance(children, list) and bool(children) and all(evaluate_condition(item, telemetry, now) for item in children)
+    if condition.get("type") == "or":
+        children = condition.get("conditions")
+        return isinstance(children, list) and bool(children) and any(evaluate_condition(item, telemetry, now) for item in children)
+    if condition.get("type") == "not":
+        child = condition.get("condition")
+        # Unknown/stale readings must not become a true condition just because
+        # NOT inverted the evaluator's fail-closed False result.
+        return (isinstance(child, dict) and _condition_has_evidence(child, telemetry, now)
+                and not evaluate_condition(child, telemetry, now))
     if condition.get("type") == "tuya_state":
         return evaluate_trigger(condition, telemetry, now)[0]
     if condition.get("type") == "weather_state":
@@ -294,6 +341,70 @@ def evaluate_condition(condition: dict[str, Any], telemetry: dict[str, Any], now
         except (TypeError, ValueError, OverflowError): return False
         return _operator(weather.get(condition.get("field")), condition.get("operator", "eq"), condition.get("value"))
     return False
+
+
+def _condition_has_evidence(condition: dict[str, Any], telemetry: dict[str, Any], now: datetime) -> bool:
+    kind = condition.get("type")
+    if kind in {"and", "or"}:
+        children = condition.get("conditions")
+        return isinstance(children, list) and bool(children) and all(
+            _condition_has_evidence(child, telemetry, now) for child in children)
+    if kind == "not":
+        child = condition.get("condition")
+        return isinstance(child, dict) and _condition_has_evidence(child, telemetry, now)
+    if kind == "tuya_state":
+        device = telemetry.get(condition.get("device_id"))
+        if (not isinstance(device, dict) or device.get("connection_state") != "local_responded"
+                or device.get("verified") is not True or device.get("device_engine_managed") is not True
+                or device.get("measurement_valid") is not True):
+            return False
+        status = device.get("status") if isinstance(device.get("status"), list) else []
+        return any(isinstance(row, dict) and row.get("code") == condition.get("code") for row in status)
+    if kind == "weather_state":
+        weather = telemetry.get("__weather__")
+        if not isinstance(weather, dict) or not _finite_number(weather.get(condition.get("field"))):
+            return False
+        try:
+            stamp = datetime.fromisoformat(str(weather.get("observed_at")).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.astimezone()
+            return (now.astimezone() - stamp.astimezone()).total_seconds() <= 3 * 3600
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return False
+
+
+def resolve_action_plan(actions: list[dict[str, Any]], telemetry: dict[str, Any], now: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Resolve bounded IF/ELSE blocks into a durable linear action queue.
+
+    The selected branch is snapshotted before any command runs, so retries and
+    Gateway restarts cannot switch branches halfway through a sequence.
+    """
+    resolved: list[dict[str, Any]] = []
+    decisions: list[dict[str, Any]] = []
+
+    def visit(items: list[dict[str, Any]], depth: int) -> None:
+        if depth > MAX_ACTION_DEPTH:
+            raise ValueError("automation_action_complexity_exceeded")
+        for item in items:
+            if item.get("type") == "if":
+                matched = evaluate_condition(item["condition"], telemetry, now)
+                decisions.append({"condition_type": item["condition"].get("type", "unknown"),
+                                  "matched": matched, "branch": "then" if matched else "else"})
+                branch = item["then"] if matched else item["else"]
+                visit(branch, depth + 1)
+            else:
+                resolved.append(item)
+                if len(resolved) > MAX_ACTIONS:
+                    raise ValueError("automation_action_complexity_exceeded")
+
+    visit(actions, 0)
+    return resolved, decisions
+
+
+def resolve_actions(actions: list[dict[str, Any]], telemetry: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+    """Compatibility helper returning only the linear queue."""
+    return resolve_action_plan(actions, telemetry, now)[0]
 
 
 def _window_valid(validity: dict[str, Any], telemetry: dict[str, Any], now: datetime) -> bool:

@@ -94,6 +94,48 @@ def test_validate_rule_accepts_delay_and_automation_actions():
     assert normalized["actions"] == payload["actions"]
 
 
+def test_compound_conditions_support_nested_and_or_not_with_fail_closed_values():
+    condition = {"type": "or", "conditions": [
+        {"type": "tuya_state", "device_id": "device-1", "code": "switch", "operator": "eq", "value": True},
+        {"type": "not", "condition": {"type": "weather_state", "field": "temperature_c", "operator": "lt", "value": 0}},
+    ]}
+    normalized = user_automation.validate_rule(valid_rule(conditions=[condition]))
+    assert user_automation.evaluate_condition(normalized["conditions"][0], fresh_telemetry(), datetime.now().astimezone()) is True
+    assert user_automation.evaluate_condition(normalized["conditions"][0], {}, datetime.now().astimezone()) is False
+
+
+def test_if_else_action_is_resolved_once_into_linear_persistable_branch():
+    branch = {"type": "if",
+              "condition": {"type": "tuya_state", "device_id": "device-1", "code": "switch", "operator": "eq", "value": True},
+              "then": [{"type": "delay", "seconds": 15}],
+              "else": [{"target_type": "tuya", "operation": "switch", "device_id": "device-2", "code": "switch", "on": False}]}
+    rule = user_automation.validate_rule(valid_rule(actions=[branch]))
+    resolved, decisions = user_automation.resolve_action_plan(rule["actions"], fresh_telemetry(), datetime.now().astimezone())
+    assert resolved == [{"type": "delay", "seconds": 15}]
+    assert decisions == [{"condition_type": "tuya_state", "matched": True, "branch": "then"}]
+    # The queue contains no branch expression, so a retry/restart keeps its choice.
+    assert all(item.get("type") != "if" for item in resolved)
+    else_queue, else_decisions = user_automation.resolve_action_plan(
+        rule["actions"], fresh_telemetry(False), datetime.now().astimezone())
+    assert else_queue == branch["else"]
+    assert else_decisions[0]["branch"] == "else"
+
+
+def test_if_else_actions_reject_unbounded_or_unsupported_branches():
+    payload = valid_rule(actions=[{"type": "if", "condition": {"type": "weather_state", "field": "temperature_c", "operator": "gt", "value": 10},
+                                  "then": [{"type": "unsupported"}], "else": []}])
+    with pytest.raises(ValueError, match="automation_action_unsupported|automation_if_action_invalid"):
+        user_automation.validate_rule(payload)
+
+
+def test_compound_condition_depth_is_bounded():
+    condition = {"type": "tuya_state", "device_id": "device-1", "code": "switch", "operator": "eq", "value": True}
+    for _ in range(user_automation.MAX_CONDITION_DEPTH + 1):
+        condition = {"type": "not", "condition": condition}
+    with pytest.raises(ValueError, match="automation_condition_complexity_exceeded"):
+        user_automation.validate_rule(valid_rule(conditions=[condition]))
+
+
 def test_validate_rule_persists_multiple_triggers_and_validity_scope():
     trigger = {"type": "tuya_state", "device_id": "device-3", "code": "presence", "operator": "eq", "value": True}
     payload = valid_rule(
