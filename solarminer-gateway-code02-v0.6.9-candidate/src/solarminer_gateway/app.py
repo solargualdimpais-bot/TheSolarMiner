@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.305"
+PACKAGE_VERSION = "0.6.306"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -2379,8 +2379,8 @@ def _run_user_automations_once() -> dict[str, int]:
                 runtime.update({"last_outcome": "running", "last_reason": "A executar ação", "last_run_at": stamp})
                 with db() as conn:
                     cursor = conn.execute("""UPDATE user_automation_rules SET runtime_json=?
-                        WHERE id=? AND enabled=1 AND trigger_json=? AND action_json=?""",
-                        (json.dumps(runtime, separators=(",", ":")), row["id"], row["trigger_json"], row["action_json"]))
+                        WHERE id=? AND enabled=1 AND trigger_json=? AND action_json=? AND runtime_json=?""",
+                        (json.dumps(runtime, separators=(",", ":")), row["id"], row["trigger_json"], row["action_json"], previous_runtime_json))
                     conn.commit()
                 # The Owner may have paused or removed the rule after this cycle
                 # read its snapshot. Do not send a command unless the pending run
@@ -2400,7 +2400,8 @@ def _run_user_automations_once() -> dict[str, int]:
                 serialized = json.dumps(runtime, ensure_ascii=False, separators=(",", ":"))
                 if serialized != previous_runtime_json:
                     with db() as conn:
-                        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?", (serialized, row["id"]))
+                        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND runtime_json=?",
+                                     (serialized, row["id"], previous_runtime_json))
                         conn.commit()
         return {"evaluated": evaluated, "fired": fired}
     finally:
