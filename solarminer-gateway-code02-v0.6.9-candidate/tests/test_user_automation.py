@@ -136,6 +136,14 @@ def test_compound_condition_depth_is_bounded():
         user_automation.validate_rule(valid_rule(conditions=[condition]))
 
 
+def test_condition_node_budget_is_shared_across_conditional_actions():
+    condition = {"type": "weather_state", "field": "temperature_c", "operator": "gt", "value": 10}
+    action = {"type": "if", "condition": condition,
+              "then": [{"type": "delay", "seconds": 1}], "else": []}
+    with pytest.raises(ValueError, match="automation_condition_complexity_exceeded"):
+        user_automation.validate_rule(valid_rule(actions=[action] * (user_automation.MAX_CONDITION_NODES + 1)))
+
+
 def test_validate_rule_persists_multiple_triggers_and_validity_scope():
     trigger = {"type": "tuya_state", "device_id": "device-3", "code": "presence", "operator": "eq", "value": True}
     payload = valid_rule(
