@@ -2,7 +2,7 @@
   "id": ".",
   "name": "The Solar Miner",
   "short_name": "Solar Miner",
-  "description": "The Solar Miner PWA v0.5.225: relatórios e falhas de entrega do Intelligence.",
+  "description": "The Solar Miner PWA v0.5.226: estado e diagnóstico detalhado dos automatismos.",
   "lang": "pt-PT",
   "start_url": "./",
   "scope": "./",

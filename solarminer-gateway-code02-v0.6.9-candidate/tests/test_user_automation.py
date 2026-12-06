@@ -106,10 +106,41 @@ def test_validate_rule_persists_multiple_triggers_and_validity_scope():
     assert normalized["validity"]["window"] == "night"
 
 
+def test_conditions_are_not_promoted_to_triggers_when_triggers_are_omitted():
+    condition = {"type": "weather_state", "field": "temperature_c", "operator": "lt", "value": 12}
+    normalized = user_automation.validate_rule(valid_rule(conditions=[condition], condition_mode="all"))
+    assert normalized["triggers"] == [normalized["trigger"]]
+    assert normalized["conditions"] == [condition]
+
+
+def test_trigger_group_keeps_result_positions_for_invalid_persisted_entries():
+    triggers = [valid_rule()["trigger"], None, {"type": "unsupported"}]
+    matched, results = user_automation.evaluate_trigger_group(
+        triggers, "any", fresh_telemetry(), datetime.now().astimezone())
+    assert matched is True
+    assert len(results) == len(triggers)
+    assert results[1] == (False, "Iniciador inválido")
+    assert results[2] == (False, "Iniciador inválido")
+
+
 def test_validate_rule_accepts_weather_as_an_additional_trigger():
     weather = {"type": "weather_state", "field": "relative_humidity_percent", "operator": "gte", "value": 80}
     normalized = user_automation.validate_rule(valid_rule(triggers=[valid_rule()["trigger"], weather], trigger_mode="all"))
     assert normalized["triggers"][1] == {**weather, "value": 80.0}
+
+
+def test_validate_rule_accepts_starter_list_without_legacy_single_trigger_field():
+    payload = valid_rule()
+    payload["triggers"] = [payload.pop("trigger")]
+    normalized = user_automation.validate_rule(payload)
+    assert normalized["trigger"] == normalized["triggers"][0]
+
+
+def test_validate_rule_rejects_legacy_trigger_that_disagrees_with_starter_list():
+    payload = valid_rule()
+    payload["triggers"] = [{"type": "schedule", "event": "fixed", "at": "12:00"}]
+    with pytest.raises(ValueError, match="automation_primary_trigger_mismatch"):
+        user_automation.validate_rule(payload)
 
 
 def test_validate_rule_accepts_manual_trigger_but_never_evaluates_it_automatically():
@@ -183,6 +214,14 @@ def test_evaluate_schedule_uses_gateway_local_weekday_and_time():
     assert user_automation.evaluate_trigger(trigger, {}, monday) == (True, "Agendado")
     assert user_automation.evaluate_trigger(trigger, {}, monday.replace(hour=20, minute=16)) == (False, "Fora do horário configurado")
     assert user_automation.evaluate_trigger(trigger, {}, monday.replace(day=10)) == (False, "Fora do horário configurado")
+
+
+def test_schedule_occurrence_has_one_minute_catchup_grace_and_stable_identity():
+    trigger = {"type": "schedule", "event": "fixed", "at": "20:15", "weekdays": [0]}
+    due = datetime(2026, 11, 9, 20, 15, 0, tzinfo=timezone.utc)
+    assert user_automation.schedule_occurrence(trigger, {}, due) == "2026-11-09T20:15+00:00"
+    assert user_automation.schedule_occurrence(trigger, {}, due.replace(second=59)) == "2026-11-09T20:15+00:00"
+    assert user_automation.schedule_occurrence(trigger, {}, due.replace(minute=16)) is None
 
 
 def test_validate_fixed_schedule_preserves_time():

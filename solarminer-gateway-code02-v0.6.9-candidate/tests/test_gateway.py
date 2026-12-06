@@ -104,6 +104,99 @@ def test_manual_automation_run_is_queued_once_and_requires_enabled_manual_rule(c
     assert disabled.json()["detail"] == "automation_disabled"
 
 
+def test_manual_toggle_is_frozen_to_an_idempotent_target_before_queue(client, monkeypatch):
+    owner, private, _ = create_owner(client)
+    signed_in = login(client, owner, private)
+    headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+    monkeypatch.setattr(gateway, "_validate_user_automation_capability", lambda rule: None)
+    monkeypatch.setattr(gateway, "_user_automation_telemetry", lambda: {
+        "device-1": {"verified": True, "measurement_valid": True,
+                     "status": [{"code": "switch", "value": True}]}})
+    created = client.post("/api/v1/automations", headers=headers, json={
+        "name": "Alternar de forma repetível", "trigger": {"type": "manual"},
+        "actions": [{"target_type": "tuya", "operation": "toggle", "device_id": "device-1", "code": "switch"}],
+        "enabled": True,
+    })
+    assert created.status_code == 200, created.text
+    rule_id = created.json()["rule"]["id"]
+    response = client.post(f"/api/v1/automations/{rule_id}/run", headers=headers, json={})
+    assert response.status_code == 200, response.text
+    with gateway.db() as conn:
+        runtime = json.loads(conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()[0])
+    assert runtime["pending_action_payload"] == [
+        {"target_type": "tuya", "operation": "switch", "device_id": "device-1", "code": "switch", "on": False}
+    ]
+
+
+def test_sequence_delay_persists_due_time_without_sleeping_in_a_worker(client):
+    owner, private, _ = create_owner(client)
+    signed_in = login(client, owner, private)
+    headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+    created = client.post("/api/v1/automations", headers=headers, json={
+        "name": "Atraso não bloqueante", "trigger": {"type": "manual"},
+        "actions": [{"type": "delay", "seconds": 3600}], "enabled": True,
+    })
+    assert created.status_code == 200, created.text
+    rule_id = created.json()["rule"]["id"]
+    assert client.post(f"/api/v1/automations/{rule_id}/run", headers=headers, json={}).status_code == 200
+    started = time.monotonic()
+    gateway._execute_user_automation_sequence(rule_id, [{"type": "delay", "seconds": 3600}])
+    assert time.monotonic() - started < 1
+    with gateway.db() as conn:
+        runtime = json.loads(conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()[0])
+    assert runtime["pending_action"] is True
+    assert runtime["pending_action_index"] == 0
+    assert runtime["delay_until"] > time.time()
+
+
+def test_state_trigger_can_fire_after_schedule_trigger_already_ran_today(client, monkeypatch):
+    from datetime import datetime, timezone
+
+    fixed_now = datetime(2026, 12, 7, 22, 0, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now.astimezone(tz) if tz else fixed_now.replace(tzinfo=None)
+
+    class FakeFuture:
+        def done(self):
+            return False
+
+    class FakeExecutor:
+        def submit(self, *args, **kwargs):
+            return FakeFuture()
+
+    monkeypatch.setattr(gateway, "datetime", FixedDateTime)
+    monkeypatch.setattr(gateway, "_user_automation_executor", FakeExecutor())
+    monkeypatch.setattr(gateway, "_user_automation_futures", {})
+    monkeypatch.setattr(gateway, "_user_automation_telemetry", lambda: {
+        "device-1": {"connection_state": "local_responded", "verified": True,
+                     "measurement_valid": True, "device_engine_managed": True,
+                     "observed_at": datetime.now(timezone.utc).isoformat(),
+                     "status": [{"code": "switch", "value": True}]}})
+    schedule = {"type": "schedule", "event": "fixed", "at": "20:15", "weekdays": list(range(7)), "offset_minutes": 0, "repeat": "daily"}
+    state = {"type": "tuya_state", "device_id": "device-1", "code": "switch", "operator": "eq", "value": True, "for_seconds": 0}
+    with gateway.db() as conn:
+        gateway.user_automation.ensure_schema(conn)
+        conn.execute("""INSERT INTO user_automation_rules
+            (id,name,enabled,trigger_json,action_json,runtime_json,created_at,updated_at,logic_json)
+            VALUES(?,?,?,?,?,?,?,?,?)""", (
+                "schedule-state-regression", "Agenda e estado", 1, json.dumps(schedule),
+                json.dumps([{"type": "delay", "seconds": 60}]),
+                json.dumps({"last_schedule_day": "2026-12-07", "schedule_occurrences": {"0": "2026-12-07T20:15+00:00"}}),
+                "2026-12-07T00:00:00+00:00", "2026-12-07T00:00:00+00:00",
+                json.dumps({"triggers": [schedule, state], "trigger_mode": "any", "conditions": [], "condition_mode": "all", "validity": {"window": "all_day", "conditions": []}}),
+            ))
+        conn.commit()
+    result = gateway._run_user_automations_once()
+    assert result["fired"] == 1
+    with gateway.db() as conn:
+        runtime = json.loads(conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id='schedule-state-regression'").fetchone()[0])
+    assert runtime["pending_action"] is True
+    assert runtime["pending_action_payload"][0]["type"] == "delay"
+
+
 def test_manual_run_endpoint_rejects_automatic_rules(client):
     owner, private, _ = create_owner(client)
     signed_in = login(client, owner, private)

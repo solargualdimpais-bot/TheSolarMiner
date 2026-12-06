@@ -44,3 +44,11 @@ test("schedule rule persistence carries recurrence and combines scope with trigg
   assert.match(engine, /scope_ended/);
   assert.match(engine, /_user_automation_reversal/);
 });
+
+test("automation list explains multiple starters and exposes the latest decision trace", () => {
+  assert.match(pwa, /triggers\.map\(describeTrigger\)/);
+  assert.match(pwa, /rule\.last_evaluation\?\.triggers/);
+  assert.match(pwa, /rule\.last_evaluation\?\.conditions/);
+  assert.match(pwa, /step\.command_confirmed===false/);
+  assert.match(schema, /last_evaluation/);
+});
