@@ -9,6 +9,94 @@ const TOPIC_TOOLS = Object.freeze({
   surplus_management: ['solarminer_topic_history', 'solarminer_source_code'],
 });
 
+// The Ollama context is 8,192 tokens. Keep MCP evidence deliberately small so
+// the prompt, schemas, two evidence responses and final JSON retain headroom.
+export const MAX_SCHEDULED_TOOL_RESULT_CHARS = 4000;
+export const MAX_SCHEDULED_SESSION_RESULT_CHARS = 6000;
+
+function serializedSize(value) {
+  try { return JSON.stringify(value).length; } catch { return Number.MAX_SAFE_INTEGER; }
+}
+
+function findLargestArray(value, path = '$', candidates = []) {
+  if (Array.isArray(value)) {
+    if (value.length > 1) candidates.push({ value, path, size: serializedSize(value) });
+    value.forEach((item, index) => findLargestArray(item, `${path}[${index}]`, candidates));
+  } else if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) findLargestArray(item, `${path}.${key}`, candidates);
+  }
+  return candidates;
+}
+
+function findLargestString(value, path = '$', candidates = []) {
+  if (Array.isArray(value)) value.forEach((item, index) => findLargestString(item, `${path}[${index}]`, candidates));
+  else if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      if (typeof item === 'string' && item.length > 240) candidates.push({ parent: value, key, value: item, path: `${path}.${key}` });
+      else findLargestString(item, `${path}.${key}`, candidates);
+    }
+  }
+}
+
+// Bound scheduled MCP output by serialized size, not just record counts: one
+// unusually large diagnostic or source field can otherwise consume the model's
+// entire context. Keep JSON valid and make every omission explicit.
+export function boundScheduledToolResult(value, maxChars = MAX_SCHEDULED_TOOL_RESULT_CHARS) {
+  if (!value || typeof value !== 'object' || !Number.isInteger(maxChars) || maxChars < 1000) return value;
+  let bounded = structuredClone(value);
+  const truncatedPaths = [];
+  while (serializedSize(bounded) > maxChars) {
+    const arrays = findLargestArray(bounded).sort((a, b) => b.size - a.size);
+    if (arrays.length) {
+      const largest = arrays[0];
+      largest.value.splice(Math.max(1, Math.ceil(largest.value.length / 2)));
+      truncatedPaths.push(largest.path);
+      continue;
+    }
+    const strings = [];
+    findLargestString(bounded, '$', strings);
+    strings.sort((a, b) => b.value.length - a.value.length);
+    if (!strings.length) break;
+    const largest = strings[0];
+    const nextLength = Math.max(120, Math.floor(largest.value.length / 2));
+    largest.parent[largest.key] = `${largest.value.slice(0, nextLength)}…[truncated]`;
+    truncatedPaths.push(largest.path);
+  }
+  const metadata = bounded.analysis_input_compaction && typeof bounded.analysis_input_compaction === 'object'
+    ? bounded.analysis_input_compaction : {};
+  bounded.analysis_input_compaction = { ...metadata, output_character_limit: maxChars,
+    output_was_truncated: truncatedPaths.length > 0, truncated_paths: [...new Set(truncatedPaths)].slice(0, 24) };
+  if (serializedSize(bounded) > maxChars) {
+    const root = bounded;
+    bounded = { topic_id: root.topic_id, gateway_version: root.gateway_version,
+      package_version: root.package_version, collected_at: root.collected_at,
+      history_hours: root.history_hours, history_window: root.history_window,
+      source_semantics: root.source_semantics,
+      analysis_input_compaction: { output_character_limit: maxChars, output_was_truncated: true,
+        truncated_paths: [...new Set(truncatedPaths)].slice(0, 24), detail_omitted_to_fit_context: true } };
+  }
+  return bounded;
+}
+
+// OpenClaude 0.36.0 exposes native tools unless they are explicitly denied.
+// Scheduled analyses must see only the topic-scoped SolarMiner MCP tools.
+export const NATIVE_TOOLS_DISALLOWED_FOR_ANALYSIS = Object.freeze([
+  'Agent', 'AskUserQuestion', 'Bash', 'Brief', 'CronCreate', 'CronDelete', 'CronList',
+  'Edit', 'EnterPlanMode', 'EnterWorktree', 'ExitPlanMode', 'ExitWorktree', 'Glob',
+  'Grep', 'LSP', 'ListMcpResources', 'ListPeers', 'Monitor', 'NotebookEdit',
+  'PowerShell', 'PushNotification', 'Read', 'ReadMcpResource', 'RepoMap', 'SendMessage',
+  'SendUserFile', 'Skill', 'Sleep', 'Snip', 'SubscribePR', 'TaskCreate', 'TaskGet',
+  'TaskList', 'TaskOutput', 'TaskStop', 'TaskUpdate', 'TodoWrite', 'ToolSearch',
+  'VerifyPlanExecution', 'WebBrowser', 'WebFetch', 'WebSearch', 'Workflow', 'Write',
+  'TeamCreate', 'TeamDelete', 'RemoteTrigger', 'SyntheticOutput',
+]);
+
+export function analysisToolRestrictions({ scheduledTopicId = null, repairMode = false } = {}) {
+  if (!scheduledTopicId && !repairMode) return {};
+  return { disallowedTools: [...NATIVE_TOOLS_DISALLOWED_FOR_ANALYSIS,
+    ...(repairMode ? ['mcp__solarminer__*'] : [])] };
+}
+
 export function toolsForScheduledTopic(topicId, availableTools) {
   if (!topicId) return availableTools;
   const allowed = TOPIC_TOOLS[topicId];
@@ -23,11 +111,43 @@ export function isToolAllowedForScheduledTopic(topicId, toolName) {
 
 function sampledSeries(values, limit = 48) {
   if (!Array.isArray(values) || values.length <= limit) return values;
-  const sampled = [];
-  for (let index = 0; index < limit; index += 1) {
-    sampled.push(values[Math.round(index * (values.length - 1) / (limit - 1))]);
+  // Preserve endpoints, recent samples and local extrema so downsampling is
+  // less likely to erase short production peaks or communication failures.
+  const indexes = new Set([0, values.length - 1]);
+  const recentStart = Math.max(0, values.length - Math.ceil(limit / 4));
+  for (let index = recentStart; index < values.length; index += 1) indexes.add(index);
+  const numeric = item => Number.isFinite(item) ? item
+    : item && typeof item === 'object' ? Number(item.value ?? item.power_w ?? item.pv_power_w) : NaN;
+  const extrema = [];
+  for (let index = 1; index < values.length - 1; index += 1) {
+    const prev = numeric(values[index - 1]); const current = numeric(values[index]); const next = numeric(values[index + 1]);
+    if (Number.isFinite(prev) && Number.isFinite(current) && Number.isFinite(next) &&
+        ((current >= prev && current >= next) || (current <= prev && current <= next))) extrema.push(index);
   }
-  return sampled;
+  const remaining = Math.max(0, limit - indexes.size);
+  for (const item of extrema.sort((a, b) => Math.abs(numeric(values[b])) - Math.abs(numeric(values[a]))).slice(0, remaining)) indexes.add(item);
+  if (indexes.size < limit) {
+    for (let index = 0; index < limit && indexes.size < limit; index += 1) {
+      indexes.add(Math.round(index * (values.length - 1) / (limit - 1)));
+    }
+  }
+  return [...indexes].sort((a, b) => a - b).slice(0, limit).map(index => values[index]);
+}
+
+function newestFirst(records) {
+  return [...records].sort((a, b) => {
+    const time = record => Date.parse(record?.occurred_at || record?.created_at || record?.timestamp || record?.at || '') || 0;
+    return time(b) - time(a);
+  });
+}
+
+function outcomeRollup(records) {
+  const counts = {};
+  for (const record of records) {
+    const label = String(record?.outcome || record?.status || record?.severity || record?.event_type || 'unspecified').slice(0, 48);
+    counts[label] = (counts[label] || 0) + 1;
+  }
+  return counts;
 }
 
 function compactEnergySummary(value) {
@@ -69,7 +189,7 @@ function compactEnergySummary(value) {
 
 function compactAutomationHistory(value) {
   if (!Array.isArray(value)) return [];
-  return value.slice(0, 100).map(item => ({
+  return newestFirst(value).slice(0, 100).map(item => ({
     id: item?.id, rule_id: item?.rule_id, rule_name: item?.rule_name,
     outcome: item?.outcome, reason: typeof item?.reason === 'string' ? item.reason.slice(0, 240) : '',
     occurred_at: item?.occurred_at,
@@ -94,12 +214,14 @@ export function compactScheduledToolResult(topicId, toolName, value) {
       ...value,
       ...(value.device_engine ? { device_engine: compactScheduledToolResult(topicId, 'solarminer_device_readings', value.device_engine) } : {}),
       ...(value.energy_engine ? { energy_engine: compactEnergySummary(value.energy_engine) } : {}),
-      recent_audit: audit.slice(0, 100),
-      recent_device_events: events.slice(0, 100),
+      recent_audit: newestFirst(audit).slice(0, 100),
+      recent_device_events: newestFirst(events).slice(0, 100),
       automation_history: compactAutomationHistory(value.automation_history),
       ...(value.diagnostics ? { diagnostics: compactScheduledToolResult(topicId, 'solarminer_gateway_diagnostics', value.diagnostics) } : {}),
       analysis_input_compaction: {
         audit_limit: 100, event_limit: 100, automation_limit: 100,
+        audit_outcomes: outcomeRollup(audit), event_outcomes: outcomeRollup(events),
+        automation_outcomes: outcomeRollup(Array.isArray(value.automation_history) ? value.automation_history : []),
         audit_was_truncated: audit.length > 100, events_were_truncated: events.length > 100,
         automation_was_truncated: (value.automation_history?.length || 0) > 100,
       },

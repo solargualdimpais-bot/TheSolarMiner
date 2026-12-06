@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { analysisToolRestrictions } from './scheduled-analysis-policy.mjs';
 
 const sdkPath = process.argv[2];
 assert.ok(sdkPath, 'pass the installed OpenClaude sdk.mjs path');
@@ -97,6 +98,7 @@ try {
       cwd: root,
       model: 'qwen3.5:9b-q4_K_M',
       permissionMode: 'default',
+      ...analysisToolRestrictions({ scheduledTopicId: 'gateway_communication' }),
       settingSources: [],
       env,
       canUseTool: async () => ({ behavior: 'deny', message: 'contract test does not permit tools' }),
@@ -135,6 +137,11 @@ try {
   assert.equal(observedRequest?.body?.model, 'qwen3.5:9b-q4_K_M');
   assert.equal(observedRequest?.body?.stream, true,
     'OpenClaude must use Ollama’s supported streaming Chat Completions endpoint');
+  const exposedToolNames = (observedRequest?.body?.tools || []).map(item => item?.function?.name || item?.name).filter(Boolean);
+  for (const nativeTool of ['Bash', 'Read', 'Glob', 'Grep', 'Write', 'Edit']) {
+    assert.equal(exposedToolNames.includes(nativeTool), false,
+      `scheduled analysis must not expose native ${nativeTool} tool schemas`);
+  }
   assert.equal(assistantContent, assistantText,
     'OpenClaude query() must yield Ollama assistant content to the host');
   console.log('PASS: OpenClaude query() sent the configured model to Ollama Chat Completions and yielded assistant text.');

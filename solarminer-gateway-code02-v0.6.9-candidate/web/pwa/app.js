@@ -3980,6 +3980,16 @@ $("#gateway-intelligence-bootstrap-start")?.addEventListener("click", async even
     button.disabled = false;
   }
 });
+function intelligenceGithubSyncStatusText(status, subject = "registo") {
+  const messages = {
+    failed: `O envio do ${subject} para o GitHub falhou; continua guardado no Gateway. Confirma a configuração em Owner → Gateway → Relatórios automáticos.`,
+    pending: `O ${subject} está guardado no Gateway e aguarda sincronização com o GitHub.`,
+    sending: `O Gateway está a enviar o ${subject} para o GitHub; mantém a cópia local.`,
+    not_configured: `A integração com o GitHub não está configurada; o ${subject} continua guardado no Gateway. Para ativar o envio, configura o token em Owner → Gateway → Relatórios automáticos.`,
+  };
+  return messages[status] || `Estado de sincronização do GitHub: ${String(status || "desconhecido")}. O ${subject} mantém-se no Gateway.`;
+}
+
 async function refreshGatewayIntelligenceReviews() {
   const output = $("#gateway-intelligence-reviews");
   if (!output || !sessionInfo().authenticated || sessionInfo().user?.role !== "owner") return;
@@ -4010,7 +4020,7 @@ async function refreshGatewayIntelligenceReviews() {
         github.rel = "noopener noreferrer"; github.textContent = "Registo privado no GitHub"; github.className = "intelligence-audit-link"; card.append(github);
       } else {
         const sync = document.createElement("p"); sync.className = "field-note";
-        sync.textContent = delivery.github_sync_status === "failed" ? "O envio para o GitHub falhou; o pedido continua guardado no Gateway." : "Pedido guardado no Gateway; o envio privado para o GitHub não está configurado.";
+        sync.textContent = intelligenceGithubSyncStatusText(delivery.github_sync_status, "pedido");
         card.append(sync);
       }
       output.append(card);
@@ -4027,7 +4037,7 @@ async function refreshGatewayIntelligenceReviews() {
         github.rel = "noopener noreferrer"; github.textContent = "Registo de auditoria"; github.className = "intelligence-audit-link"; card.append(github);
       } else if (analysis.github_sync_status && analysis.github_sync_status !== "recorded") {
         const sync = document.createElement("p"); sync.className = "field-note";
-        sync.textContent = analysis.github_sync_status === "failed" ? "O registo GitHub não foi enviado; a análise continua guardada no Gateway." : "Registo GitHub não configurado; análise guardada no Gateway.";
+        sync.textContent = intelligenceGithubSyncStatusText(analysis.github_sync_status, "análise");
         card.append(sync);
       }
       if (analysis.report_text) {
@@ -4039,7 +4049,7 @@ async function refreshGatewayIntelligenceReviews() {
       const findings = Array.isArray(analysis.findings) ? analysis.findings : [];
       if (["failed", "skipped"].includes(analysis.status)) {
         const reason = document.createElement("p"); reason.className = `intelligence-analysis-error status-${analysis.status}`;
-        const reasons = { analysis_timeout: "o limite de duas horas foi atingido", analysis_busy: "o Intelligence estava ocupado", analysis_schedule_missed: "o serviço esteve indisponível durante o horário desta análise", analysis_response_invalid: "o relatório devolvido estava incompleto ou num formato inválido", analysis_failed: "ocorreu uma falha durante a análise" };
+        const reasons = { analysis_timeout: "o limite de duas horas foi atingido", analysis_busy: "o Intelligence estava ocupado", analysis_schedule_missed: "o serviço esteve indisponível durante o horário desta análise", analysis_response_invalid: "o relatório devolvido estava incompleto ou num formato inválido", analysis_tool_failures: "uma ou mais ferramentas de evidência falharam ou foram recusadas; abre o conteúdo enviado para ver os detalhes", analysis_failed: "ocorreu uma falha durante a análise" };
         reason.textContent = analysis.error_code ? `Não foi possível concluir: ${reasons[analysis.error_code] || analysis.error_code.replaceAll("_", " ")}.` : "Não foi possível concluir esta avaliação.";
         card.append(reason);
       } else if (!findings.length) {

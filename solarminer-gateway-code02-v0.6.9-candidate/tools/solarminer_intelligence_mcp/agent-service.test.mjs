@@ -721,7 +721,7 @@ async function loadScheduledReportHelpers() {
   const start = source.indexOf('// BEGIN scheduled-report-parsing');
   const end = source.indexOf('// END scheduled-report-parsing');
   assert.ok(start !== -1 && end > start, 'scheduled report helper markers must exist');
-  const code = `${source.slice(start, end)}\nexport { createFinalAnswerTracker, extractReportObject, parseScheduledReport, prepareScheduledReport, scheduledReportRepairPrompt };`;
+  const code = `const sanitizeSdkError = error => ({ message: String(error?.message || error).replace(/(token=)[^\\s]+/ig, '$1[REDACTED]') });\n${source.slice(start, end)}\nexport { createFinalAnswerTracker, extractReportObject, parseScheduledReport, prepareScheduledReport, repeatedToolFailureReason, scheduledReportRepairPrompt };`;
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 }
 
@@ -805,6 +805,43 @@ test('scheduled report parser rejects ambiguous, truncated and incomplete report
     assert.deepEqual(parsed.findings, []);
     assert.equal(parsed.reportText, answer);
   }
+});
+
+test('repeated tool failures are classified as failed analysis and never sent through JSON repair', async () => {
+  const { prepareScheduledReport, repeatedToolFailureReason } = await loadScheduledReportHelpers();
+  const stopped = 'Stopped: repeated tool failures detected.\nTool calls failed 3 times with `unknown error`.';
+  assert.equal(repeatedToolFailureReason(stopped), 'analysis_tool_failures');
+  assert.equal(repeatedToolFailureReason(JSON.stringify(validScheduledReport), ['Bash']), 'analysis_tool_failures');
+  let repairCalls = 0;
+  const parsed = await prepareScheduledReport(scheduledTopicFixture, { finalAnswer: stopped }, async () => {
+    repairCalls += 1;
+    return { finalAnswer: JSON.stringify(validScheduledReport) };
+  });
+  assert.equal(repairCalls, 0);
+  assert.equal(parsed.errorCode, 'analysis_tool_failures');
+  assert.equal(parsed.reportText, stopped);
+  assert.deepEqual(parsed.findings, []);
+
+  const denied = await prepareScheduledReport(scheduledTopicFixture,
+    { finalAnswer: JSON.stringify(validScheduledReport), deniedTools: ['Bash'] }, async () => {
+      repairCalls += 1;
+      return { finalAnswer: JSON.stringify(validScheduledReport) };
+    });
+  assert.equal(repairCalls, 0);
+  assert.equal(denied.errorCode, 'analysis_tool_failures');
+  assert.match(denied.reportText, /Bash: chamada recusada pela política/);
+});
+
+test('scheduled tool errors are included in the retained report with credentials redacted', async () => {
+  const { prepareScheduledReport } = await loadScheduledReportHelpers();
+  const parsed = await prepareScheduledReport(scheduledTopicFixture, {
+    finalAnswer: JSON.stringify(validScheduledReport),
+    toolFailures: [{ tool: 'solarminer_topic_history', detail: 'Connection refused token=secret-value' }],
+  }, async () => { throw new Error('unexpected repair'); });
+  assert.equal(parsed.errorCode, undefined);
+  assert.match(parsed.reportText, /solarminer_topic_history: Connection refused/);
+  assert.match(parsed.reportText, /token=\[REDACTED\]/);
+  assert.doesNotMatch(parsed.reportText, /secret-value/);
 });
 
 test('final answer tracker ignores tool narration and uses a successful SDK result only as fallback', async () => {

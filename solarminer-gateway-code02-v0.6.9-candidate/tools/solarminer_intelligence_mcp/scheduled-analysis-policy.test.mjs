@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compactScheduledToolResult, isToolAllowedForScheduledTopic, toolsForScheduledTopic } from './scheduled-analysis-policy.mjs';
+import { analysisToolRestrictions, boundScheduledToolResult, compactScheduledToolResult, isToolAllowedForScheduledTopic, toolsForScheduledTopic } from './scheduled-analysis-policy.mjs';
 
 const available = ['solarminer_device_readings', 'solarminer_recent_events', 'solarminer_energy_forecast_evaluation',
   'solarminer_gateway_diagnostics', 'solarminer_github_diagnostics', 'solarminer_update_outcomes',
@@ -17,6 +17,18 @@ test('scheduled analyses expose only the read-only sources relevant to their top
   assert.deepEqual(toolsForScheduledTopic('unknown', available), []);
   assert.equal(isToolAllowedForScheduledTopic('readings', 'solarminer_gateway_diagnostics'), false);
   assert.equal(isToolAllowedForScheduledTopic('', 'solarminer_gateway_diagnostics'), true);
+});
+
+test('scheduled analysis hides native tools but keeps topic MCP tools available', () => {
+  const scheduled = analysisToolRestrictions({ scheduledTopicId: 'gateway_communication' }).disallowedTools;
+  assert.ok(scheduled.includes('Bash'));
+  assert.ok(scheduled.includes('Read'));
+  assert.ok(scheduled.includes('Glob'));
+  assert.ok(scheduled.includes('Write'));
+  assert.equal(scheduled.includes('mcp__solarminer__*'), false);
+  assert.deepEqual(analysisToolRestrictions({}), {});
+  const repair = analysisToolRestrictions({ scheduledTopicId: 'gateway_communication', repairMode: true }).disallowedTools;
+  assert.ok(repair.includes('mcp__solarminer__*'), 'format-only retry must not see MCP or native tools');
 });
 
 test('scheduled diagnostics and repository reports are bounded and mark omissions', () => {
@@ -77,4 +89,18 @@ test('topic history compacts every included source and marks omitted records', (
   assert.equal(compact.analysis_input_compaction.audit_was_truncated, true);
   assert.equal(compact.analysis_input_compaction.automation_was_truncated, true);
   assert.equal(JSON.stringify(compact).includes('must not escape'), false);
+});
+
+test('scheduled MCP results stay within a total character budget and report what was omitted', () => {
+  const input = { topic_id: 'gateway_communication', gateway_version: '0.6.303',
+    recent_device_events: Array.from({ length: 200 }, (_, index) => ({ id: index, detail: 'event'.repeat(80) })),
+    diagnostics: { allowlisted_service_journal: 'journal-entry\n'.repeat(5000) },
+    history_window: { hours: 168, since: '2026-01-01T00:00:00Z' } };
+  const bounded = boundScheduledToolResult(input, 5000);
+  assert.ok(JSON.stringify(bounded).length <= 5000);
+  assert.equal(bounded.topic_id, input.topic_id);
+  assert.equal(bounded.gateway_version, input.gateway_version);
+  assert.equal(bounded.analysis_input_compaction.output_was_truncated, true);
+  assert.ok(bounded.analysis_input_compaction.truncated_paths.length > 0);
+  assert.ok(input.recent_device_events.length === 200, 'bounding must not mutate the original tool result');
 });

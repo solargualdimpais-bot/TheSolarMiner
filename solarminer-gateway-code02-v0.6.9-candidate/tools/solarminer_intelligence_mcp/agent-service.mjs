@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { installOpenClaudeErrorHook, setIntelligenceDiagnosticContext, writeIntelligenceDiagnostic,
   sanitizeSdkError } from './sdk-diagnostics.mjs';
+import { analysisToolRestrictions } from './scheduled-analysis-policy.mjs';
 
 const sdkPath = process.env.SOLARMINER_OPENCLAUDE_SDK || '/opt/solarminer/intelligence/app/node_modules/@twigpine/openclaude/dist/sdk.mjs';
 const { query } = await import(pathToFileURL(sdkPath).href);
@@ -603,6 +604,10 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
   active = true;
   activeDiagnosticId = diagnosticId;
   const abortController = new AbortController();
+  const deniedTools = new Set();
+  const scheduledToolFailures = [];
+  const scheduledToolCalls = [];
+  let scheduledToolFailureCount = 0;
   // The 9B local model can take several minutes on CPU. The PWA, Gateway and
   // Nginx use slightly longer deadlines so the model's own timeout is decisive.
   const timeoutMs = Number.isInteger(timeoutOverrideMs) && timeoutOverrideMs > 0
@@ -621,16 +626,17 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
       prompt,
       options: {
         cwd: development ? developmentWorkspace : cwd,
-        sessionId: repairMode ? randomUUID() : development ? await persistentSessionId(true)
+        sessionId: repairMode || scheduledTopicId ? randomUUID() : development ? await persistentSessionId(true)
           : process.env.SOLARMINER_INTELLIGENCE_SESSION_ID || await persistentSessionId(),
         permissionMode: 'default',
+        ...analysisToolRestrictions({ scheduledTopicId, repairMode }),
         model: inference.model,
         env: inference.env,
         abortController,
         systemPrompt: repairMode
           ? 'You are reformatting one supplied SolarMiner report. Do not use tools, add evidence, infer facts, or refer to prior sessions. Return only the supplied information in the required JSON structure. If a finding is incomplete, omit it; if no complete findings remain, return an empty findings array and explain that in the summary.'
           : scheduledTopicId
-          ? `You are SolarMiner Intelligence performing the scheduled read-only evaluation for topic ${scheduledTopicId}. Use only the topic-specific read-only MCP tools exposed to you. First obtain the Gateway version from a data tool, then use solarminer_source_code to list and read the smallest relevant source files from the exact installed Gateway release; never assume a different checkout or branch is running. Large source files are returned in bounded chunks: follow next_offset_bytes only when more code is needed to understand the relevant path. Read the minimum relevant evidence, do not request unrelated datasets or repeat queries, and respect history window and truncation markers. Preserve source, timestamp, freshness, version, and unavailable/truncated markers. Never infer missing facts. Produce a concise valid JSON report with at most three concrete findings; each finding must cite evidence and may propose a code change, but must never execute changes or control devices. If evidence is insufficient, return zero findings and state why in the summary.`
+          ? `You are SolarMiner Intelligence evaluating only ${scheduledTopicId}. Use exactly one call to solarminer_topic_history, then at most one source-code listing and two small reads from the exact Gateway release version returned by the history. Do not call other tools, repeat calls, or ask for unrelated data. Preserve evidence timestamps, version, source and truncation markers; never infer unavailable facts. Return only compact valid JSON with a title, a concise summary and at most three findings. Each finding must include observed evidence, a concrete suggestion and evidence references. Never execute changes, commands or device controls. If the evidence is incomplete, say what could not be established and return no unsupported findings.`
           : development
           ? 'You are SolarMiner Intelligence in an isolated source-development session. Use the read-only SolarMiner MCP tools to verify the reported problem, then make a focused code change in this checkout only when evidence supports it. Add new regression tests when useful, but do not edit existing test files, release workflows, Git metadata, signing material, or claim tests were run. After a source change, invoke solarminer_validate_intelligence_workspace with gateway-python for Gateway Python changes, intelligence for MCP/agent changes, or both when appropriate, and report the exact results. You have no shell or publication tools. Do not access or modify the live installation, database, settings, services, or devices. Report evidence, exact changed files, and validation still required. Essential energy and protection behavior must remain local and independent of the cloud model.'
           : 'You are SolarMiner Intelligence. Use only the read-only SolarMiner MCP tools. Never claim live device data when a tool marks it cached or unavailable. Compare all Gateway-reported equipment, energy-engine readings, production/consumption forecasts and history. Evaluate forecast error, bias, confidence and calibration using the Energy Engine evidence. Analyze update failures/rollbacks from persisted diagnostics. Compare device commands with later observed state, clearly distinguishing confirmed, unconfirmed and unavailable responses. Assess DPS mappings using exact product identity and source confidence; label unknowns and conflicts, never guess a physical meaning or unit. MAC/IP discovery is limited to cached inventory; do not scan the LAN. You may formulate concrete, testable software-change proposals for any engine, with evidence and regression tests, but never execute a device command, change active settings, edit production code, bypass tests/signatures/recovery, or claim a proposed algorithm is validated. Essential energy and protection behavior must remain local and independent of the cloud model.',
@@ -656,6 +662,7 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
         },
         canUseTool: async (name, input) => {
           if (repairMode) {
+            deniedTools.add(name);
             await auditDeniedTool(name);
             return { behavior: 'deny', message: 'Tools are disabled while reformatting a report.' };
           }
@@ -674,7 +681,9 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
           }
           // Record the denied action centrally before returning the denial. If
           // the audit endpoint is unavailable, the tool remains denied anyway.
+          deniedTools.add(name);
           await auditDeniedTool(name);
+          if (scheduledTopicId) appendRequestDiagnosticEvent(diagnosticId, 'scheduled_tool_denied', { tool_name: name });
           return { behavior: 'deny', message: development
             ? 'Only read-only SolarMiner MCP tools and file operations confined to the isolated source workspace are allowed.'
             : 'Only the read-only SolarMiner MCP tools are allowed.' };
@@ -700,6 +709,10 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
       for (const block of blocks) {
         if (block?.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
           toolNamesByUseId.set(block.id, block.name.slice(0, 96));
+          if (scheduledTopicId) {
+            scheduledToolCalls.push(block.name.slice(0, 96));
+            if (scheduledToolCalls.length > 24) scheduledToolCalls.shift();
+          }
         }
       }
       const diagnosticEntry = requestDiagnostics.get(diagnosticId);
@@ -709,7 +722,14 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
       const toolResults = toolResultBlocks.length;
       const toolFailures = toolResultBlocks.filter(item => item.is_error === true).length;
       for (const failedResult of toolResultBlocks.filter(item => item.is_error === true)) {
+        scheduledToolFailureCount += 1;
         const toolName = typeof failedResult.tool_use_id === 'string' ? toolNamesByUseId.get(failedResult.tool_use_id) : null;
+        const detail = Array.isArray(failedResult.content)
+          ? failedResult.content.filter(part => typeof part?.text === 'string').map(part => part.text).join(' ').slice(0, 1200)
+          : typeof failedResult.content === 'string' ? failedResult.content.slice(0, 1200) : '';
+        const safeDetail = sanitizeSdkError(detail || 'A ferramenta devolveu um erro sem detalhe.').message.replace(/[\r\n\t]+/g, ' ').slice(0, 280);
+        scheduledToolFailures.push({ tool: toolName || 'ferramenta sem nome', detail: safeDetail });
+        if (scheduledToolFailures.length > 12) scheduledToolFailures.shift();
         appendRequestDiagnosticEvent(diagnosticId, 'mcp_tool_failed', {
           ...(toolName ? { tool_name: toolName } : {}), tool_error: true,
         });
@@ -762,15 +782,30 @@ async function runAnalysis(prompt, { development = false, provider = 'ollama', d
       throw new Error('analysis_returned_no_text');
     }
     updateRequestDiagnostic(diagnosticId, { stage: 'sdk_completed', state: 'completed' });
-    return { status: 'ok', answer, provider, finalAnswer: finalAnswer.text, finalAnswerSource: finalAnswer.source };
+    return { status: 'ok', answer, provider, finalAnswer: finalAnswer.text,
+      finalAnswerSource: finalAnswer.source, deniedTools: [...deniedTools].slice(0, 20),
+      toolFailures: scheduledToolFailures, toolFailureCount: scheduledToolFailureCount,
+      toolCalls: scheduledToolCalls };
   } catch (error) {
     const current = typeof diagnosticId === 'string' ? requestDiagnostics.get(diagnosticId) : null;
     const safeError = sanitizeSdkError(error);
+    const toolFailureCode = scheduledTopicId && deniedTools.size
+      ? repeatedToolFailureReason('', [...deniedTools]) : '';
     writeIntelligenceDiagnostic({ diagnosticId, stage: current?.stage || 'sdk_query_exception',
       durationMs: Date.now() - analysisStartedAt, source: 'openclaude_query_exception', error });
     updateRequestDiagnostic(diagnosticId, { state: 'failed', errorType: safeError.name || 'Error',
-      errorCode: timeoutTriggered ? 'SDK_TIMEOUT' : typeof error?.code === 'string' ? error.code : null,
+      errorCode: timeoutTriggered ? 'SDK_TIMEOUT' : toolFailureCode || (typeof error?.code === 'string' ? error.code : null),
       errorMessage: safeError.message });
+    if (scheduledTopicId && scheduledToolFailures.length) {
+      try { error.toolFailures = [...scheduledToolFailures]; error.toolFailureCount = scheduledToolFailureCount;
+        error.toolCalls = [...scheduledToolCalls]; } catch { /* SDK error can be immutable */ }
+    }
+    if (toolFailureCode) {
+      appendRequestDiagnosticEvent(diagnosticId, 'scheduled_tool_failure_stop', { denied_tools: [...deniedTools].slice(0, 20) });
+      throw Object.assign(new Error(toolFailureCode), { errorCode: toolFailureCode, cause: error,
+        toolFailures: [...scheduledToolFailures], toolFailureCount: scheduledToolFailureCount,
+        deniedTools: [...deniedTools], toolCalls: [...scheduledToolCalls] });
+    }
     throw error;
   } finally {
     clearTimeout(timeout);
@@ -922,6 +957,13 @@ function parseScheduledReport(answer, topic, { rawText = answer } = {}) {
     findings, reportText: rawText, report: { title: report.title, summary: report.summary, findings } };
 }
 
+function repeatedToolFailureReason(answer, deniedTools = []) {
+  if (Array.isArray(deniedTools) && deniedTools.length) return 'analysis_tool_failures';
+  if (typeof answer !== 'string') return '';
+  return /Stopped:\s*repeated tool failures detected|Tool calls failed\s+\d+\s+times(?:\s+with\s+[`'"].*?[`'"])?/i.test(answer)
+    ? 'analysis_tool_failures' : '';
+}
+
 function scheduledReportRepairPrompt(topic, previousAnswer) {
   const maxChars = 6000;
   if (typeof previousAnswer !== 'string' || !previousAnswer.trim() || previousAnswer.length > maxChars) return null;
@@ -951,10 +993,33 @@ function boundedRepairReportText(original, correction) {
   return serialized;
 }
 
+function appendToolFailureEvidence(reportText, failures = [], deniedTools = [], toolCalls = [], failureCount = 0) {
+  const lines = [];
+  for (const failure of failures.slice(0, 8)) {
+    const detail = sanitizeSdkError(String(failure.detail || 'falha sem detalhe')).message.replace(/[\r\n\t]+/g, ' ').slice(0, 280);
+    lines.push(`- ${String(failure.tool || 'ferramenta').slice(0, 96)}: ${detail}`);
+  }
+  for (const tool of deniedTools.slice(0, 8)) lines.push(`- ${String(tool).slice(0, 96)}: chamada recusada pela política de ferramentas.`);
+  if (!lines.length && !toolCalls.length) return String(reportText || '').slice(0, 19000);
+  const sections = [];
+  if (toolCalls.length) sections.push(`Sequência de ferramentas (${toolCalls.length} chamadas registadas): ${toolCalls.slice(0, 24).map((name, index) => `${index + 1}. ${String(name).slice(0, 96)}`).join(' → ')}`);
+  if (lines.length) sections.push(`Falhas de ferramentas (${Math.max(failureCount, failures.length)} observadas; ${failures.length} detalhes guardados):\n${lines.join('\n')}`);
+  const suffix = `\n\nDiagnóstico das ferramentas (evidência técnica, não validada como causa-raiz):\n${sections.join('\n')}`;
+  return `${String(reportText || '').slice(0, Math.max(0, 19000 - suffix.length))}${suffix}`;
+}
+
 async function prepareScheduledReport(topic, initial, analyze = runAnalysis) {
   const original = typeof initial?.finalAnswer === 'string' ? initial.finalAnswer.trim().slice(0, 16000) : '';
+  if (repeatedToolFailureReason(original, initial?.deniedTools)) {
+    return { title: topic.title,
+      summary: 'A investigação foi interrompida por falhas repetidas de ferramentas; não há evidência suficiente para avaliar este tema.',
+    findings: [], reportText: appendToolFailureEvidence(original || 'A avaliação terminou após uma ou mais chamadas de ferramentas recusadas.',
+        initial?.toolFailures || [], initial?.deniedTools || [], initial?.toolCalls || [], initial?.toolFailureCount || 0),
+      errorCode: 'analysis_tool_failures' };
+  }
   let parsed = parseScheduledReport(original, topic, { rawText: original });
-  if (!parsed.errorCode) return parsed;
+  if (!parsed.errorCode) return { ...parsed, reportText: appendToolFailureEvidence(parsed.reportText,
+    initial?.toolFailures || [], initial?.deniedTools || [], initial?.toolCalls || [], initial?.toolFailureCount || 0) };
   const repairPrompt = scheduledReportRepairPrompt(topic, original);
   if (!repairPrompt) return { ...parsed, summary: 'Resposta original inválida ou demasiado longa para uma correção segura.' };
   let correction = '';
@@ -1058,7 +1123,7 @@ async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {
   try {
     if (skipReason) throw Object.assign(new Error(skipReason), { skipReason });
     const report = await runAnalysis(
-      `Executa a avaliação agendada do tema “${topic.title}” usando os relatórios, erros, dados e ferramentas disponíveis do SolarMiner. Considera apenas evidência observável; identifica fontes e datas, distingue dados atuais, históricos, em cache e indisponíveis. Não examines temas fora deste âmbito e não alteres código, configurações, serviços ou equipamentos. Devolve exclusivamente JSON válido com a forma: {"title":"...","summary":"...","findings":[{"title":"...","observed":"...","suggestion":"...","evidence":["..."],"files":["..."],"test_plan":"..."}]}. Cada finding tem de ser uma proposta concreta, sustentada por evidência, e pode haver zero propostas. Nunca inventes ficheiros, métricas ou resultados de testes.`,
+      `Avalia apenas “${topic.title}”. Passos: (1) consulta uma vez o histórico persistido de até 168 horas; (2) lista o código da versão Gateway devolvida e lê no máximo dois blocos dos ficheiros estritamente relevantes; (3) compara o comportamento esperado pelo código com os dados e erros observados. Não alteres código, configuração, serviços ou dispositivos. Cita a fonte e a data em cada evidência. Não inventes causas, ficheiros, métricas ou testes; se faltarem dados, explica a lacuna e devolve findings vazio. Produz no máximo três achados concretos com observação, sugestão e evidências. A resposta tem de ser apenas JSON válido neste formato: {"title":"título","summary":"resumo","findings":[{"title":"achado","observed":"facto observado","suggestion":"alteração testável","evidence":["fonte e data"],"files":[],"test_plan":"validação proposta"}]}. Exemplo válido quando não há evidência suficiente: {"title":"${topic.title}","summary":"Não foi possível concluir: o histórico consultado não contém evidência suficiente.","findings":[]}`,
       { timeoutOverrideMs: 2 * 60 * 60 * 1000, scheduledTopicId: topic.id },
     );
     const parsed = await prepareScheduledReport(topic, report);
@@ -1067,10 +1132,13 @@ async function runScheduledAnalysis(topic, scheduledFor, { skipReason = '' } = {
       status: parsed.errorCode ? 'failed' : parsed.findings.length ? 'completed' : 'no_findings',
       error_code: parsed.errorCode || '' };
   } catch (error) {
-    const reason = error?.skipReason || (error?.errorCode === 'SDK_TIMEOUT' || /timeout|timed.?out/i.test(String(error?.message || ''))
-      ? 'analysis_timeout' : error?.message === 'analysis_busy' ? 'analysis_busy' : 'analysis_failed');
+    const reason = error?.skipReason || (error?.errorCode === 'analysis_tool_failures' ? 'analysis_tool_failures'
+      : error?.errorCode === 'SDK_TIMEOUT' || /timeout|timed.?out/i.test(String(error?.message || ''))
+        ? 'analysis_timeout' : error?.message === 'analysis_busy' ? 'analysis_busy' : 'analysis_failed');
     payload = { title: topic.title, summary: `A avaliação não foi concluída. Motivo: ${reason}.`,
-      report_text: `A avaliação agendada não foi concluída. Motivo registado: ${reason}.`, findings: [],
+      report_text: appendToolFailureEvidence(`A avaliação agendada não foi concluída. Motivo registado: ${reason}.`,
+        error?.toolFailures || [], error?.deniedTools || (error?.errorCode === 'analysis_tool_failures' ? ['ferramenta recusada ou interrompida'] : []),
+        error?.toolCalls || [], error?.toolFailureCount || 0), findings: [],
       status: ['analysis_busy', 'analysis_schedule_missed'].includes(reason) ? 'skipped' : 'failed', error_code: reason };
   }
   const scheduledForText = scheduledFor.toISOString();
