@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.305"
+PACKAGE_VERSION = "0.6.307"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -2135,8 +2135,34 @@ def _execute_user_automation_action(action: dict[str, Any]) -> dict[str, Any]:
             "transport": "shelly_lan"}
 
 
+def _resolve_user_automation_toggles(actions: list[dict[str, Any]], telemetry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Freeze toggle intent to an explicit target before any retry can occur."""
+    resolved = []
+    for action in actions:
+        if action.get("operation") != "toggle" or action.get("target_type") not in {"tuya", "shelly"}:
+            resolved.append(action)
+            continue
+        device_key = action["device_id"] if action["target_type"] == "tuya" else f"__shelly__:{action['device_id']}"
+        device = telemetry.get(device_key)
+        if (not isinstance(device, dict) or device.get("verified") is not True or
+                device.get("measurement_valid") is not True):
+            raise RuntimeError("automation_toggle_state_unavailable")
+        status = device.get("status")
+        current = None
+        if action["target_type"] == "tuya" and isinstance(status, list):
+            item = next((entry for entry in status if isinstance(entry, dict) and entry.get("code") == action.get("code")), None)
+            current = item.get("value") if isinstance(item, dict) else None
+        elif action["target_type"] == "shelly" and isinstance(status, dict):
+            component = status.get(f"switch:{action.get('channel', 0)}")
+            current = component.get("output") if isinstance(component, dict) else None
+        if not isinstance(current, bool):
+            raise RuntimeError("automation_toggle_state_unavailable")
+        resolved.append({**action, "operation": "switch", "on": not current})
+    return resolved
+
+
 def _execute_user_automation_sequence(rule_id: str, actions: list[dict[str, Any]]) -> None:
-    """Run one sequence off the one-second evaluator; persist each completed step."""
+    """Run ready sequence steps; delays persist a due time without tying up a worker."""
     results: list[dict[str, Any]] = []
     try:
         with db() as conn:
@@ -2146,6 +2172,9 @@ def _execute_user_automation_sequence(rule_id: str, actions: list[dict[str, Any]
         name = str(row["name"])
         runtime = user_automation._json(row["runtime_json"])
         index = max(0, min(len(actions), int(runtime.get("pending_action_index", 0) or 0)))
+        stored_results = runtime.get("pending_action_results")
+        if isinstance(stored_results, list):
+            results = [item for item in stored_results if isinstance(item, dict)]
         while index < len(actions):
             with db() as conn:
                 enabled = conn.execute("SELECT enabled FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()
@@ -2156,17 +2185,20 @@ def _execute_user_automation_sequence(rule_id: str, actions: list[dict[str, Any]
                 due = runtime.get("delay_until")
                 if not isinstance(due, (int, float)):
                     due = time.time() + action["seconds"]
-                    runtime["delay_until"] = due
+                    runtime.update({"delay_until": due, "retry_after": due,
+                                    "last_outcome": "waiting", "last_reason": "A aguardar atraso da sequência"})
                     with db() as conn:
-                        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?",
+                        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND enabled=1",
                                      (json.dumps(runtime, separators=(",", ":")), rule_id))
                         conn.commit()
-                while time.time() < due:
-                    time.sleep(min(0.5, max(0.05, due - time.time())))
+                    return
+                if time.time() < due:
+                    runtime["retry_after"] = due
                     with db() as conn:
-                        enabled = conn.execute("SELECT enabled FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()
-                    if not enabled or not enabled["enabled"]:
-                        return
+                        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND enabled=1",
+                                     (json.dumps(runtime, separators=(",", ":")), rule_id))
+                        conn.commit()
+                    return
                 result = {"delay_completed": True, "seconds": action["seconds"]}
                 runtime.pop("delay_until", None)
             else:
@@ -2203,15 +2235,21 @@ def _execute_user_automation_sequence(rule_id: str, actions: list[dict[str, Any]
                     return
                 runtime = user_automation._json(row["runtime_json"])
                 attempts = min(12, int(runtime.get("attempts", 0) or 0) + 1)
-                reason = f"Ação falhou; o ciclo continua e a sequência será tentada novamente: {str(exc)[:120]}"
+                action_index = max(0, min(len(actions) - 1, int(runtime.get("pending_action_index", 0) or 0)))
+                failed_action = actions[action_index] if actions else {}
+                action_kind = failed_action.get("target_type", failed_action.get("type", "unknown")) if isinstance(failed_action, dict) else "unknown"
+                reason = f"Ação {action_index + 1} ({action_kind}) falhou; será tentada novamente ({type(exc).__name__})"
                 runtime.update({"pending_action": True, "attempts": attempts,
                                 "retry_after": time.time() + min(300, 5 * (2 ** min(attempts, 6))),
                                 "last_outcome": "failed", "last_reason": reason, "last_run_at": utcnow()})
                 conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?",
                              (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id))
                 _record_user_automation_event(conn, rule_id, str(row["name"]), "failed", reason,
-                                              {"error_type": type(exc).__name__})
-                audit(conn, None, "user_automation.execute", rule_id, "failed", {"error_type": type(exc).__name__})
+                                              {"error_type": type(exc).__name__, "failed_action_index": action_index,
+                                               "action_type": action_kind, "completed_actions": results})
+                audit(conn, None, "user_automation.execute", rule_id, "failed",
+                      {"error_type": type(exc).__name__, "failed_action_index": action_index,
+                       "action_type": action_kind})
                 conn.commit()
         except Exception:
             LOG.exception("Could not persist user automation sequence failure id=%s", rule_id)
@@ -2299,11 +2337,78 @@ def _run_user_automations_once() -> dict[str, int]:
                         conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?", (serialized, row["id"]))
                         conn.commit()
                 continue
-            results_by_trigger = [user_automation.evaluate_trigger(item, telemetry, now) for item in triggers if isinstance(item, dict)]
             mode = logic.get("trigger_mode", "any")
-            matched = (all(item[0] for item in results_by_trigger) if mode == "all" else any(item[0] for item in results_by_trigger)) if results_by_trigger else False
-            reason = "Condições de ativação cumpridas" if matched else next((item[1] for item in results_by_trigger if not item[0]), "Condição falsa")
+            _, raw_trigger_results = user_automation.evaluate_trigger_group(triggers, mode, telemetry, now)
+            trigger_since = runtime.get("trigger_since") if isinstance(runtime.get("trigger_since"), dict) else {}
+            seen_occurrences = runtime.get("schedule_occurrences") if isinstance(runtime.get("schedule_occurrences"), dict) else {}
+            once_completed = set(runtime.get("schedule_once_completed", [])) if isinstance(runtime.get("schedule_once_completed"), list) else set()
+            results_by_trigger: list[tuple[bool, str]] = []
+            schedule_event_fired = False
+            now_epoch = time.time()
+            for index, item in enumerate(triggers):
+                if not isinstance(item, dict):
+                    results_by_trigger.append((False, "Iniciador inválido"))
+                    continue
+                key = str(index)
+                if item.get("type") == "schedule":
+                    occurrence = user_automation.schedule_occurrence(item, telemetry, now)
+                    if item.get("repeat") == "once" and key in once_completed:
+                        occurrence = None
+                    if occurrence and seen_occurrences.get(key) != occurrence:
+                        results_by_trigger.append((True, "Agendado"))
+                        seen_occurrences[key] = occurrence
+                        schedule_event_fired = True
+                        if item.get("repeat") == "once":
+                            once_completed.add(key)
+                    else:
+                        results_by_trigger.append((False, "Fora do horário configurado"))
+                    continue
+                raw_matched, raw_reason = raw_trigger_results[index]
+                if not raw_matched:
+                    trigger_since.pop(key, None)
+                    results_by_trigger.append((False, raw_reason))
+                    continue
+                since = trigger_since.get(key)
+                if not isinstance(since, (int, float)):
+                    since = now_epoch
+                    trigger_since[key] = since
+                duration = int(item.get("for_seconds", 0) or 0)
+                stable = now_epoch - since >= duration
+                results_by_trigger.append((stable, "Condição estabilizada" if stable else "A aguardar estabilidade"))
+            runtime["trigger_since"] = trigger_since
+            runtime["schedule_occurrences"] = seen_occurrences
+            runtime["schedule_once_completed"] = sorted(once_completed)
+            trigger_matches = [item[0] for item in results_by_trigger]
+            trigger_matched = (all(trigger_matches) if mode == "all" else any(trigger_matches)) if trigger_matches else False
+            conditions = logic.get("conditions") if isinstance(logic.get("conditions"), list) else []
+            condition_mode = logic.get("condition_mode", "all")
+            condition_results = [user_automation.evaluate_condition(item, telemetry, now) for item in conditions]
+            conditions_matched = (any(condition_results) if condition_mode == "any" else all(condition_results)) if condition_results else True
+            matched = trigger_matched and conditions_matched
             scope_valid = user_automation.evaluate_validity(validity, telemetry, now)
+            reason = ("Iniciador e condições cumpridos" if matched else
+                      next((item[1] for item in results_by_trigger if not item[0]), "Iniciador não confirmado") if not trigger_matched else
+                      "As condições adicionais não estão cumpridas")
+            evaluation = {
+                "trigger_mode": mode,
+                "triggers": [{"index": index, "type": item.get("type", "unknown"),
+                              "matched": result[0], "reason": result[1]}
+                             for index, (item, result) in enumerate(zip(triggers, results_by_trigger))
+                             if isinstance(item, dict)],
+                "condition_mode": condition_mode,
+                "conditions": [{"index": index, "type": item.get("type", "unknown"), "matched": result}
+                               for index, (item, result) in enumerate(zip(conditions, condition_results))],
+                "conditions_matched": conditions_matched,
+                "validity_matched": scope_valid,
+            }
+            previous_evaluation = runtime.get("last_evaluation") if isinstance(runtime.get("last_evaluation"), dict) else {}
+            try:
+                evaluation_age = (datetime.now(timezone.utc) - datetime.fromisoformat(
+                    str(previous_evaluation.get("at", "")).replace("Z", "+00:00")).astimezone(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                evaluation_age = float("inf")
+            if any(previous_evaluation.get(key) != value for key, value in evaluation.items()) or evaluation_age >= 30:
+                runtime["last_evaluation"] = {"at": utcnow(), **evaluation}
             bounded_scope = validity.get("window", "all_day") != "all_day" or bool(validity.get("conditions"))
             scope_ended = (bounded_scope and not scope_valid and runtime.get("scope_active") is True
                            and runtime.get("pending_action") is not True)
@@ -2318,36 +2423,19 @@ def _run_user_automations_once() -> dict[str, int]:
             elif runtime.get("pending_action") is True:
                 should_fire = False
                 runtime.update({"last_outcome": "waiting", "last_reason": "A aguardar repetição segura da ação"})
-            elif any(item.get("type") == "schedule" for item in triggers if isinstance(item, dict)):
-                day_key = now.date().isoformat()
-                is_once = any(item.get("type") == "schedule" and item.get("repeat") == "once" for item in triggers if isinstance(item, dict))
-                should_fire = matched and scope_valid and runtime.get("last_schedule_day") != day_key and runtime.get("trigger_active") is not True and not (is_once and runtime.get("schedule_completed") is True)
-                if not matched:
-                    runtime["trigger_active"] = False
-                    runtime.update({"last_outcome": "waiting", "last_reason": reason})
-                elif not scope_valid:
-                    runtime["trigger_active"] = True
-                    runtime.update({"last_outcome": "waiting", "last_reason": "A condição não cruza com o âmbito de validade"})
             else:
-                if not matched:
-                    runtime.update({"condition_since": None, "fired_for_condition": False, "trigger_active": False,
-                                    "last_outcome": "waiting", "last_reason": reason})
-                    should_fire = False
-                else:
-                    runtime["trigger_active"] = True
-                    if not scope_valid:
-                        runtime.update({"last_outcome": "waiting", "last_reason": "A condição não cruza com o âmbito de validade"})
-                        should_fire = False
-                        since = None
-                    else:
-                        since = runtime.get("condition_since")
-                    if scope_valid and not isinstance(since, (int, float)):
-                        since = time.time()
-                        runtime["condition_since"] = since
-                    due = bool(scope_valid and time.time() - since >= max((int(item.get("for_seconds", 0)) for item in triggers if isinstance(item, dict)), default=0))
-                    should_fire = due and runtime.get("fired_for_condition") is not True
-                    runtime.update({"last_outcome": "ready" if due else "waiting",
-                                    "last_reason": "Condição estabilizada" if due else "A aguardar estabilidade da condição"})
+                state_trigger_ready = any(result[0] for item, result in zip(triggers, results_by_trigger)
+                                          if isinstance(item, dict) and item.get("type") != "schedule")
+                should_fire = (trigger_matched and conditions_matched and scope_valid and
+                               (schedule_event_fired or (state_trigger_ready and runtime.get("fired_for_condition") is not True)))
+                runtime["trigger_active"] = bool(trigger_matched)
+                if not trigger_matched and state_trigger_ready is False:
+                    runtime["fired_for_condition"] = False
+                runtime.update({"last_outcome": "ready" if should_fire else "waiting",
+                                "last_reason": reason if not trigger_matched or not conditions_matched else
+                                "A condição não cruza com o âmbito de validade" if not scope_valid else
+                                "Iniciador estabilizado" if should_fire else "À espera de nova transição do iniciador"})
+            stamp = utcnow()
             if scope_ended:
                 runtime["scope_active"] = False
                 runtime["scope_baseline"] = {}
@@ -2358,6 +2446,17 @@ def _run_user_automations_once() -> dict[str, int]:
                     runtime.update({"last_reason": "O âmbito terminou; a restaurar o estado anterior dos dispositivos"})
             if should_fire:
                 if not retry_pending:
+                    try:
+                        actions = _resolve_user_automation_toggles(actions, telemetry)
+                    except RuntimeError:
+                        runtime.update({"last_outcome": "blocked",
+                                        "last_reason": "Não foi possível obter estado local válido para resolver a ação alternar"})
+                        with db() as conn:
+                            conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND enabled=1 AND runtime_json=?",
+                                         (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")),
+                                          row["id"], previous_runtime_json))
+                            conn.commit()
+                        continue
                     runtime["pending_action"] = True
                     runtime["pending_action_payload"] = actions
                     runtime["pending_action_index"] = 0
@@ -2370,17 +2469,14 @@ def _run_user_automations_once() -> dict[str, int]:
                         if bounded_scope:
                             runtime["scope_active"] = True
                             runtime["scope_baseline"] = _user_automation_baseline(actions, telemetry)
-                        if any(item.get("type") == "schedule" for item in triggers if isinstance(item, dict)):
-                            runtime["last_schedule_day"] = now.date().isoformat()
-                            if any(item.get("type") == "schedule" and item.get("repeat") == "once" for item in triggers if isinstance(item, dict)):
-                                runtime["schedule_completed"] = True
-                        else: runtime["fired_for_condition"] = True
+                        if not schedule_event_fired:
+                            runtime["fired_for_condition"] = True
                 actions = runtime.get("pending_action_payload") if isinstance(runtime.get("pending_action_payload"), list) else actions
                 runtime.update({"last_outcome": "running", "last_reason": "A executar ação", "last_run_at": stamp})
                 with db() as conn:
                     cursor = conn.execute("""UPDATE user_automation_rules SET runtime_json=?
-                        WHERE id=? AND enabled=1 AND trigger_json=? AND action_json=?""",
-                        (json.dumps(runtime, separators=(",", ":")), row["id"], row["trigger_json"], row["action_json"]))
+                        WHERE id=? AND enabled=1 AND trigger_json=? AND action_json=? AND logic_json=? AND runtime_json=?""",
+                        (json.dumps(runtime, separators=(",", ":")), row["id"], row["trigger_json"], row["action_json"], row["logic_json"], previous_runtime_json))
                     conn.commit()
                 # The Owner may have paused or removed the rule after this cycle
                 # read its snapshot. Do not send a command unless the pending run
@@ -2400,7 +2496,8 @@ def _run_user_automations_once() -> dict[str, int]:
                 serialized = json.dumps(runtime, ensure_ascii=False, separators=(",", ":"))
                 if serialized != previous_runtime_json:
                     with db() as conn:
-                        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?", (serialized, row["id"]))
+                        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND runtime_json=?",
+                                     (serialized, row["id"], previous_runtime_json))
                         conn.commit()
         return {"evaluated": evaluated, "fired": fired}
     finally:
@@ -4963,7 +5060,10 @@ def read_user_automations(session: dict[str, Any] = Depends(require_permission("
         events = user_automation.history(conn, 50)
     return {"rules": rules, "history": events, "capabilities": _user_automation_capabilities(),
             "engine": {"state": "running", "evaluation_interval_seconds": 1, "local_only": True,
-                       "measurement_validity_policy": "five_times_device_latency"}}
+                       "measurement_validity_policy": "five_times_device_latency",
+                       "per_rule_execution": "single",
+                       "max_parallel_sequences": 8,
+                       "max_queued_sequences": user_automation.MAX_RULES}}
 
 
 @app.post("/api/v1/automations")
@@ -5050,11 +5150,20 @@ def run_user_automation(rule_id: str, session: dict[str, Any] = Depends(require_
         actions = user_automation._json(row["action_json"])
         if not isinstance(actions, list) or not actions:
             raise HTTPException(409, "automation_actions_missing")
+        conditions = logic.get("conditions") if isinstance(logic, dict) and isinstance(logic.get("conditions"), list) else []
+        if conditions and not user_automation.evaluate_group(
+                conditions, logic.get("condition_mode", "all"),
+                _user_automation_telemetry(), datetime.now().astimezone()):
+            raise HTTPException(409, "automation_conditions_not_met")
         validity = logic.get("validity") if isinstance(logic, dict) else None
         if isinstance(validity, dict) and (validity.get("window", "all_day") != "all_day" or validity.get("conditions")):
             if not user_automation.evaluate_validity(
                     validity, _user_automation_telemetry(), datetime.now().astimezone()):
                 raise HTTPException(409, "automation_validity_not_met")
+        try:
+            actions = _resolve_user_automation_toggles(actions, _user_automation_telemetry())
+        except RuntimeError as exc:
+            raise HTTPException(409, "automation_toggle_state_unavailable") from exc
         previous_runtime = row["runtime_json"]
         runtime.update({"pending_action": True, "pending_action_payload": actions,
                         "pending_action_index": 0, "pending_action_results": [],
@@ -5081,15 +5190,18 @@ def dry_run_user_automation(payload: dict[str, Any], session: dict[str, Any] = D
         _require_owner(session, conn)
     telemetry = _user_automation_telemetry()
     now = datetime.now().astimezone()
-    trigger_results = [user_automation.evaluate_trigger(item, telemetry, now) for item in rule.get("triggers", [rule["trigger"]])]
     mode = rule.get("trigger_mode", "any")
-    triggered = all(item[0] for item in trigger_results) if mode == "all" else any(item[0] for item in trigger_results)
+    triggered, trigger_results = user_automation.evaluate_trigger_group(rule.get("triggers", [rule["trigger"]]), mode, telemetry, now)
+    conditions = rule.get("conditions", [])
+    conditions_match = user_automation.evaluate_group(conditions, rule.get("condition_mode", "all"), telemetry, now)
     valid = user_automation.evaluate_validity(rule.get("validity", {"window": "all_day", "conditions": []}), telemetry, now)
-    return {"matched": triggered and valid,
-            "reason": "Condições e âmbito de validade compatíveis" if triggered and valid else
-                      "A condição não cruza com o âmbito de validade" if triggered else
-                      next((item[1] for item in trigger_results if not item[0]), "Condição falsa"),
-            "trigger_matched": triggered, "validity_matched": valid, "command_sent": False}
+    return {"matched": triggered and conditions_match and valid,
+            "reason": "Iniciador, condições e âmbito de validade compatíveis" if triggered and conditions_match and valid else
+                      "As condições adicionais não estão cumpridas" if triggered and not conditions_match else
+                      "A condição não cruza com o âmbito de validade" if triggered and conditions_match else
+                      next((item[1] for item in trigger_results if not item[0]), "Iniciador não confirmado"),
+            "trigger_matched": triggered, "conditions_matched": conditions_match,
+            "validity_matched": valid, "command_sent": False}
 
 
 @app.get("/api/v1/site/profile")

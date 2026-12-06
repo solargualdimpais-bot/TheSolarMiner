@@ -49,7 +49,11 @@ def validate_rule(payload: Any) -> dict[str, Any]:
     name = payload.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_NAME:
         raise ValueError("automation_name_invalid")
-    trigger, action = payload.get("trigger"), payload.get("action")
+    supplied_triggers = payload.get("triggers")
+    trigger = payload.get("trigger")
+    if trigger is None and isinstance(supplied_triggers, list) and supplied_triggers:
+        trigger = supplied_triggers[0]
+    action = payload.get("action")
     actions = payload.get("actions")
     if actions is None and isinstance(payload.get("action"), dict):
         actions = [payload["action"]]
@@ -154,7 +158,10 @@ def validate_rule(payload: Any) -> dict[str, Any]:
         else:
             raise ValueError("automation_action_unsupported")
         normalized_actions.append(dict(action))
-    triggers = payload.get("triggers", [trigger, *payload.get("conditions", [])] if isinstance(payload.get("conditions", []), list) else [trigger])
+    # Conditions are gates evaluated after a starter fires.  Older code merged
+    # them into the trigger list when callers omitted ``triggers``, changing
+    # AND/OR semantics and making condition-only rules behave unpredictably.
+    triggers = supplied_triggers if supplied_triggers is not None else [trigger]
     if not isinstance(triggers, list) or not triggers or len(triggers) > 32:
         raise ValueError("automation_triggers_invalid")
     # Revalidate each trigger using the same strict rules while retaining the legacy field.
@@ -163,6 +170,8 @@ def validate_rule(payload: Any) -> dict[str, Any]:
         if not isinstance(candidate, dict): raise ValueError("automation_triggers_invalid")
         if candidate == trigger: normalized_triggers.append(trigger); continue
         normalized_triggers.append(_validate_trigger(candidate))
+    if not normalized_triggers or normalized_triggers[0] != trigger:
+        raise ValueError("automation_primary_trigger_mismatch")
     if any(item.get("type") == "manual" for item in normalized_triggers) and normalized_triggers != [{"type": "manual"}]:
         raise ValueError("automation_manual_trigger_exclusive")
     trigger_mode = payload.get("trigger_mode", "any")
@@ -320,6 +329,22 @@ def evaluate_validity(validity: dict[str, Any], telemetry: dict[str, Any], now: 
         validity.get("conditions", []), validity.get("condition_mode", "all"), telemetry, now)
 
 
+def evaluate_trigger_group(triggers: list[dict[str, Any]], mode: str,
+                           telemetry: dict[str, Any], now: datetime) -> tuple[bool, list[tuple[bool, str]]]:
+    """Evaluate starter events independently; conditions are evaluated separately."""
+    results = []
+    for item in triggers:
+        if not isinstance(item, dict):
+            results.append((False, "Iniciador inválido"))
+            continue
+        try:
+            results.append(evaluate_trigger(item, telemetry, now))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            results.append((False, "Iniciador inválido"))
+    matched = (all(item[0] for item in results) if mode == "all" else any(item[0] for item in results)) if results else False
+    return matched, results
+
+
 def evaluate_trigger(trigger: dict[str, Any], telemetry: dict[str, Any], now: datetime) -> tuple[bool, str]:
     if trigger.get("type") == "manual":
         return False, "A aguardar execução manual"
@@ -327,18 +352,10 @@ def evaluate_trigger(trigger: dict[str, Any], telemetry: dict[str, Any], now: da
         matched = evaluate_condition(trigger, telemetry, now)
         return matched, "Condição meteorológica verdadeira" if matched else "Condição meteorológica não confirmada"
     if trigger["type"] == "schedule":
-        event = trigger.get("event", "fixed")
-        if event == "fixed":
-            target = now.replace(hour=int(trigger["at"][:2]), minute=int(trigger["at"][3:]), second=0, microsecond=0)
-        else:
-            solar = telemetry.get("__solar__")
-            try:
-                raw = solar.get(event) if isinstance(solar, dict) else None
-                target = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(now.tzinfo)
-                target = target.replace(second=0, microsecond=0) + timedelta(minutes=int(trigger.get("offset_minutes", 0)))
-            except (TypeError, ValueError, OverflowError, AttributeError):
-                return False, "Horário solar indisponível"
-        ready = now.strftime("%H:%M") == target.strftime("%H:%M") and now.weekday() in trigger["weekdays"]
+        target = schedule_occurrence(trigger, telemetry, now)
+        if target is None:
+            return False, "Fora do horário configurado"
+        ready = True
         return ready, "Agendado" if ready else "Fora do horário configurado"
     item = telemetry.get(trigger["device_id"])
     if (not isinstance(item, dict) or item.get("connection_state") != "local_responded"
@@ -365,6 +382,36 @@ def evaluate_trigger(trigger: dict[str, Any], telemetry: dict[str, Any], now: da
     return matched, "Condição verdadeira" if matched else "Condição falsa"
 
 
+def schedule_occurrence(trigger: dict[str, Any], telemetry: dict[str, Any], now: datetime,
+                        catchup_seconds: int = 60) -> str | None:
+    """Return the due local occurrence while it is inside one minute of grace.
+
+    Schedules have minute precision. The grace avoids losing a due run to a
+    delayed one-second evaluator, while the caller persists the occurrence ID
+    to prevent duplicate execution after subsequent polls or Gateway restarts.
+    """
+    event = trigger.get("event", "fixed")
+    if event == "fixed":
+        at = trigger.get("at")
+        if not isinstance(at, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", at):
+            return None
+        target = now.replace(hour=int(at[:2]), minute=int(at[3:]), second=0, microsecond=0)
+    else:
+        solar = telemetry.get("__solar__")
+        try:
+            raw = solar.get(event) if isinstance(solar, dict) else None
+            target = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(now.tzinfo)
+            target = target.replace(second=0, microsecond=0) + timedelta(minutes=int(trigger.get("offset_minutes", 0)))
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            return None
+    if target.weekday() not in trigger.get("weekdays", list(range(7))):
+        return None
+    age = (now - target).total_seconds()
+    if age < 0 or age >= max(1, int(catchup_seconds)):
+        return None
+    return target.isoformat(timespec="minutes")
+
+
 def _json(value: Any) -> Any:
     try:
         return json.loads(value)
@@ -381,10 +428,14 @@ def list_rules(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         result.append({"id": row["id"], "name": row["name"], "enabled": bool(row["enabled"]),
                        "trigger": trigger, "triggers": logic.get("triggers", [trigger]),
                        "trigger_mode": logic.get("trigger_mode", "any"),
+                       "conditions": logic.get("conditions", []),
+                       "condition_mode": logic.get("condition_mode", "all"),
                        "validity": logic.get("validity", {"window": "all_day", "conditions": [], "condition_mode": "all"}),
                        "actions": _json(row["action_json"]),
                        "last_outcome": runtime.get("last_outcome"), "last_reason": runtime.get("last_reason"),
-                       "last_run_at": runtime.get("last_run_at"), "updated_at": row["updated_at"]})
+                       "last_run_at": runtime.get("last_run_at"),
+                       "last_evaluation": runtime.get("last_evaluation") if isinstance(runtime.get("last_evaluation"), dict) else None,
+                       "updated_at": row["updated_at"]})
     return result
 
 

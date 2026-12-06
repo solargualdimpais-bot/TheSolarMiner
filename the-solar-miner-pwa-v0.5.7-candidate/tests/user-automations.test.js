@@ -140,7 +140,7 @@ test("status-device selector filters favorites, configured divisions, then all d
 });
 
 test("static cache is versioned for the current Owner admin release", () => {
-  const expectedCache = `the-solar-miner-static-v${pwaPackage.version}-intelligence-delivery-audit`;
+  const expectedCache = `the-solar-miner-static-v${pwaPackage.version}-automation-execution-traces`;
   assert.ok(worker.includes(expectedCache), `service worker cache must match embedded PWA ${pwaPackage.version}`);
 });
 
