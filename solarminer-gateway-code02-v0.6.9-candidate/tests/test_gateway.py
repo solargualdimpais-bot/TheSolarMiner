@@ -95,6 +95,17 @@ def test_manual_automation_run_is_queued_once_and_requires_enabled_manual_rule(c
     assert duplicate.status_code == 409
     assert duplicate.json()["detail"] == "automation_run_in_progress"
 
+    update_payload = {"name": "Rotina alterada", "trigger": {"type": "manual"},
+                      "actions": [{"type": "delay", "seconds": 120}], "enabled": True}
+    in_progress_update = client.put(f"/api/v1/automations/{rule_id}", headers=headers, json=update_payload)
+    assert in_progress_update.status_code == 409
+    assert in_progress_update.json()["detail"] == "automation_run_in_progress"
+
+    update_payload["enabled"] = False
+    paused_update = client.put(f"/api/v1/automations/{rule_id}", headers=headers, json=update_payload)
+    assert paused_update.status_code == 200, paused_update.text
+    assert paused_update.json()["rule"]["enabled"] is False
+
     with gateway.db() as conn:
         conn.execute("UPDATE user_automation_rules SET enabled=0,runtime_json='{}' WHERE id=?", (rule_id,))
         conn.commit()
@@ -203,6 +214,55 @@ def test_local_notification_action_is_saved_in_automation_run_history(client, mo
         "notification_created": True, "title": "SolarMiner", "message": "Excedente disponível"}]
 
 
+@pytest.mark.parametrize("policy,expected_calls,expected_outcome", [
+    ("stop", 1, "failed"),
+    ("continue", 2, "unconfirmed"),
+])
+def test_unconfirmed_device_action_obeys_error_policy(client, monkeypatch, policy, expected_calls, expected_outcome):
+    owner, private, _ = create_owner(client)
+    signed_in = login(client, owner, private)
+    headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+    monkeypatch.setattr(gateway, "_validate_user_automation_capability", lambda rule: None)
+    actions = [
+        {"target_type": "tuya", "operation": "switch", "device_id": "device-a", "code": "switch", "on": True},
+        {"target_type": "tuya", "operation": "switch", "device_id": "device-b", "code": "switch", "on": True},
+    ]
+    created = client.post("/api/v1/automations", headers=headers, json={
+        "name": "Política de confirmação", "trigger": {"type": "manual"},
+        "actions": actions, "error_policy": policy, "enabled": True,
+    })
+    assert created.status_code == 200, created.text
+    rule_id = created.json()["rule"]["id"]
+    with gateway.db() as conn:
+        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?",
+                     (json.dumps({"pending_action": True, "pending_action_index": 0,
+                                  "pending_action_results": [], "pending_action_payload": actions}), rule_id))
+        conn.commit()
+    calls = []
+
+    def execute(action):
+        calls.append(action["device_id"])
+        return {"command_confirmed": len(calls) > 1}
+
+    monkeypatch.setattr(gateway, "_execute_user_automation_action", execute)
+    gateway._execute_user_automation_sequence(rule_id, actions)
+
+    assert calls == ["device-a", "device-b"][:expected_calls]
+    with gateway.db() as conn:
+        runtime = json.loads(conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()[0])
+        event = gateway.user_automation.history(conn, 1)[0]
+    assert runtime["last_outcome"] == expected_outcome
+    assert event["outcome"] == expected_outcome
+    if policy == "stop":
+        assert runtime["pending_action"] is True
+        assert runtime["pending_action_index"] == 0
+        assert event["details"]["completed_actions"] == []
+    else:
+        assert runtime["pending_action"] is False
+        assert event["details"]["actions"][0]["action_failed"] is True
+        assert event["details"]["actions"][1]["command_confirmed"] is True
+
+
 def test_parallel_automation_dispatches_only_explicit_tuya_targets(monkeypatch):
     import threading
 
@@ -279,6 +339,61 @@ def test_state_trigger_can_fire_after_schedule_trigger_already_ran_today(client,
         runtime = json.loads(conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id='schedule-state-regression'").fetchone()[0])
     assert runtime["pending_action"] is True
     assert runtime["pending_action_payload"][0]["type"] == "delay"
+
+
+def test_schedule_and_true_state_trigger_do_not_duplicate_any_mode_run(client, monkeypatch):
+    from datetime import datetime, timezone
+
+    fixed_now = datetime(2026, 12, 7, 20, 15, 10, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now.astimezone(tz) if tz else fixed_now.replace(tzinfo=None)
+
+    class CompletedFuture:
+        def done(self):
+            return True
+
+    class ImmediateExecutor:
+        def submit(self, function, *args, **kwargs):
+            function(*args, **kwargs)
+            return CompletedFuture()
+
+    monkeypatch.setattr(gateway, "datetime", FixedDateTime)
+    monkeypatch.setattr(gateway.user_automation.time, "time", lambda: fixed_now.timestamp())
+    monkeypatch.setattr(gateway, "_user_automation_executor", ImmediateExecutor())
+    monkeypatch.setattr(gateway, "_user_automation_futures", {})
+    monkeypatch.setattr(gateway, "_user_automation_telemetry", lambda: {
+        "device-1": {"connection_state": "local_responded", "verified": True,
+                     "measurement_valid": True, "device_engine_managed": True,
+                     "observed_at": fixed_now.isoformat(),
+                     "status": [{"code": "switch", "value": True}]}})
+    schedule = {"type": "schedule", "event": "fixed", "at": "20:15",
+                "weekdays": list(range(7)), "offset_minutes": 0, "repeat": "daily"}
+    state = {"type": "tuya_state", "device_id": "device-1", "code": "switch",
+             "operator": "eq", "value": True, "for_seconds": 0}
+    with gateway.db() as conn:
+        gateway.user_automation.ensure_schema(conn)
+        conn.execute("""INSERT INTO user_automation_rules
+            (id,name,enabled,trigger_json,action_json,runtime_json,created_at,updated_at,logic_json)
+            VALUES(?,?,?,?,?,?,?,?,?)""", (
+                "schedule-state-any", "Agenda e estado", 1, json.dumps(schedule),
+                json.dumps([{"type": "notification", "title": "Teste", "message": "Uma execução"}]),
+                "{}", "2026-12-07T00:00:00+00:00", "2026-12-07T00:00:00+00:00",
+                json.dumps({"triggers": [schedule, state], "trigger_mode": "any", "conditions": [],
+                            "condition_mode": "all", "validity": {"window": "all_day", "conditions": []}}),
+            ))
+        conn.commit()
+
+    first = gateway._run_user_automations_once()
+    second = gateway._run_user_automations_once()
+    with gateway.db() as conn:
+        event_count = conn.execute("SELECT COUNT(*) FROM user_automation_runs WHERE rule_id=?",
+                                   ("schedule-state-any",)).fetchone()[0]
+    assert first["fired"] == 1
+    assert second["fired"] == 0
+    assert event_count == 1
 
 
 def test_manual_run_endpoint_rejects_automatic_rules(client):

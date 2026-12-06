@@ -114,6 +114,8 @@ def validate_rule(payload: Any) -> dict[str, Any]:
 
     action_budget, condition_budget = [0], [0]
     normalized_actions = [_validate_action(action, 0, action_budget, condition_budget) for action in actions]
+    if _max_expanded_action_count(normalized_actions) > MAX_ACTIONS:
+        raise ValueError("automation_action_complexity_exceeded")
     # Conditions are gates evaluated after a starter fires. Older code merged
     # them into the trigger list when callers omitted ``triggers``.
     triggers = supplied_triggers if supplied_triggers is not None else [trigger]
@@ -268,6 +270,23 @@ def _validate_action(action: Any, depth: int, budget: list[int], condition_budge
     else:
         raise ValueError("automation_action_unsupported")
     return dict(action)
+
+
+def _max_expanded_action_count(actions: list[dict[str, Any]]) -> int:
+    """Bound the durable queue size before a rule can be saved or triggered."""
+    total = 0
+    for action in actions:
+        kind = action.get("type")
+        if kind == "if":
+            total += max(_max_expanded_action_count(action["then"]),
+                         _max_expanded_action_count(action["else"]))
+        elif kind == "repeat":
+            total += action["count"] * _max_expanded_action_count(action["actions"])
+        else:
+            total += 1
+        if total > MAX_ACTIONS:
+            return total
+    return total
 
 def _operator(actual: Any, operator: str, expected: Any) -> bool:
     if operator in {"eq", "ne"}:

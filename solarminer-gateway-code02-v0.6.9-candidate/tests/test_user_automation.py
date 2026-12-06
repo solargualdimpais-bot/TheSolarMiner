@@ -163,6 +163,18 @@ def test_repeat_action_is_bounded_and_expands_to_durable_linear_queue():
         user_automation.validate_rule(valid_rule(actions=[{"type": "repeat", "count": 21, "actions": [action]}]))
 
 
+def test_repeat_expansion_is_rejected_at_save_when_durable_queue_would_exceed_limit():
+    actions = [{"type": "delay", "seconds": 1} for _ in range(13)]
+    with pytest.raises(ValueError, match="automation_action_complexity_exceeded"):
+        user_automation.validate_rule(valid_rule(actions=[{"type": "repeat", "count": 20, "actions": actions}]))
+    accepted = user_automation.validate_rule(valid_rule(actions=[{
+        "type": "repeat", "count": 20,
+        "actions": [{"type": "delay", "seconds": 1} for _ in range(12)],
+    }]))
+    expanded, _ = user_automation.resolve_action_plan(accepted["actions"], {}, datetime.now().astimezone())
+    assert len(expanded) == 240
+
+
 def test_parallel_action_rejects_toggle_and_unbounded_branches():
     switch = {"target_type": "tuya", "operation": "switch", "device_id": "device-a", "code": "switch", "on": True}
     toggle = {"target_type": "tuya", "operation": "toggle", "device_id": "device-b", "code": "switch"}
