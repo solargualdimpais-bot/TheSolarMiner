@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 
 const root = new URL("../../solarminer-gateway-code02-v0.6.9-candidate/", import.meta.url);
+const pwaPackage = JSON.parse(fs.readFileSync(new URL("web/pwa/package.json", root), "utf8"));
 const app = fs.readFileSync(new URL("web/pwa/app.js", root), "utf8");
 const api = fs.readFileSync(new URL("web/pwa/gateway-auth.js", root), "utf8");
 const worker = fs.readFileSync(new URL("web/pwa/service-worker.js", root), "utf8");
@@ -134,7 +135,8 @@ test("status-device selector filters favorites, configured divisions, then all d
 });
 
 test("static cache is versioned for the current Owner admin release", () => {
-  assert.match(worker, /the-solar-miner-static-v0\.5\.223-intelligence-delivery-audit/);
+  const expectedCache = `the-solar-miner-static-v${pwaPackage.version}-intelligence-delivery-audit`;
+  assert.ok(worker.includes(expectedCache), `service worker cache must match embedded PWA ${pwaPackage.version}`);
 });
 
 test("Agenda trigger opens navigable time, sunrise, sunset, and repeat controls without a city selector", () => {
