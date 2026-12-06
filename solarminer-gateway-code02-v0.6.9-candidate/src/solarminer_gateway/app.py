@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.309"
+PACKAGE_VERSION = "0.6.310"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -2245,13 +2245,19 @@ def _execute_user_automation_sequence(rule_id: str, actions: list[dict[str, Any]
                 runtime.pop("wait_action_index", None)
                 runtime.pop("wait_deadline", None)
             else:
+                result = None
                 try:
                     result = _execute_user_automation_action(action)
+                    if result.get("command_confirmed") is False:
+                        raise RuntimeError("automation_action_not_confirmed")
                 except Exception as action_exc:
                     if error_policy != "continue":
                         raise
-                    result = {"action_failed": True, "error_type": type(action_exc).__name__,
-                              "action_type": action.get("type", action.get("target_type", "unknown"))}
+                    if isinstance(result, dict):
+                        result = {**result, "action_failed": True, "error_type": type(action_exc).__name__}
+                    else:
+                        result = {"action_failed": True, "error_type": type(action_exc).__name__,
+                                  "action_type": action.get("type", action.get("target_type", "unknown"))}
             results.append(result)
             index += 1
             if runtime.pop("sequence_stopped", False):
@@ -2534,7 +2540,7 @@ def _run_user_automations_once() -> dict[str, int]:
                         if bounded_scope:
                             runtime["scope_active"] = True
                             runtime["scope_baseline"] = _user_automation_baseline(actions, telemetry)
-                        if not schedule_event_fired:
+                        if state_trigger_ready:
                             runtime["fired_for_condition"] = True
                 actions = runtime.get("pending_action_payload") if isinstance(runtime.get("pending_action_payload"), list) else actions
                 runtime.update({"last_outcome": "running", "last_reason": "A executar ação", "last_run_at": stamp})
@@ -5192,6 +5198,9 @@ def update_user_automation(rule_id: str, payload: dict[str, Any], session: dict[
         old = conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()
         if not old:
             raise HTTPException(404, "automation_not_found")
+        old_runtime = user_automation._json(old["runtime_json"])
+        if rule["enabled"] and isinstance(old_runtime, dict) and old_runtime.get("pending_action") is True:
+            raise HTTPException(409, "automation_run_in_progress")
         logic = {key: rule[key] for key in ("triggers", "trigger_mode", "conditions", "condition_mode", "validity", "error_policy")}
         conn.execute("UPDATE user_automation_rules SET name=?,enabled=?,trigger_json=?,action_json=?,runtime_json=?,updated_at=?,logic_json=? WHERE id=?",
             (rule["name"], int(rule["enabled"]), json.dumps(rule["trigger"], ensure_ascii=False),
