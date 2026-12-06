@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.307"
+PACKAGE_VERSION = "0.6.309"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -2076,6 +2076,19 @@ def _user_automation_capabilities() -> dict[str, Any]:
 
 def _execute_user_automation_action(action: dict[str, Any]) -> dict[str, Any]:
     """Execute only explicit target states through the existing local adapters."""
+    if action.get("type") == "notification":
+        # The notification is persisted in the automation run history. This is
+        # a Gateway-local inbox event, not a claim of push delivery to a phone.
+        return {"command_confirmed": True, "notification_created": True,
+                "title": action["title"], "message": action["message"]}
+    if action.get("type") == "parallel":
+        # The validator restricts this to absolute, idempotent LAN writes. A
+        # bounded pool avoids simultaneous toggles or recursive rule starts.
+        with ThreadPoolExecutor(max_workers=min(4, len(action["actions"])),
+                                thread_name_prefix="automation-parallel") as pool:
+            results = list(pool.map(_execute_user_automation_action, action["actions"]))
+        return {"command_confirmed": all(item.get("command_confirmed", False) for item in results),
+                "parallel_results": results}
     if action.get("type") == "automation":
         with db() as conn:
             updated = conn.execute("UPDATE user_automation_rules SET enabled=?,updated_at=? WHERE id=?",
@@ -2166,11 +2179,13 @@ def _execute_user_automation_sequence(rule_id: str, actions: list[dict[str, Any]
     results: list[dict[str, Any]] = []
     try:
         with db() as conn:
-            row = conn.execute("SELECT name,runtime_json FROM user_automation_rules WHERE id=? AND enabled=1", (rule_id,)).fetchone()
+            row = conn.execute("SELECT name,runtime_json,logic_json FROM user_automation_rules WHERE id=? AND enabled=1", (rule_id,)).fetchone()
         if not row:
             return
         name = str(row["name"])
         runtime = user_automation._json(row["runtime_json"])
+        rule_logic = user_automation._json(row["logic_json"])
+        error_policy = rule_logic.get("error_policy", "stop") if isinstance(rule_logic, dict) else "stop"
         index = max(0, min(len(actions), int(runtime.get("pending_action_index", 0) or 0)))
         stored_results = runtime.get("pending_action_results")
         if isinstance(stored_results, list):
@@ -2201,29 +2216,74 @@ def _execute_user_automation_sequence(rule_id: str, actions: list[dict[str, Any]
                     return
                 result = {"delay_completed": True, "seconds": action["seconds"]}
                 runtime.pop("delay_until", None)
+            elif action.get("type") == "wait":
+                now_epoch = time.time()
+                wait_index = runtime.get("wait_action_index")
+                deadline = runtime.get("wait_deadline")
+                if wait_index != index or not isinstance(deadline, (int, float)):
+                    deadline = now_epoch + action["timeout_seconds"]
+                    runtime.update({"wait_action_index": index, "wait_deadline": deadline})
+                telemetry = _user_automation_telemetry()
+                condition_met = user_automation.evaluate_condition(
+                    action["condition"], telemetry, datetime.now().astimezone())
+                if condition_met:
+                    result = {"wait_completed": True, "condition_met": True}
+                elif now_epoch >= deadline:
+                    result = {"wait_completed": False, "timed_out": True,
+                              "on_timeout": action["on_timeout"]}
+                    if action["on_timeout"] == "stop":
+                        runtime["sequence_stopped"] = True
+                else:
+                    runtime.update({"retry_after": min(deadline, now_epoch + 2),
+                                    "last_outcome": "waiting",
+                                    "last_reason": "A aguardar condição até ao timeout configurado"})
+                    with db() as conn:
+                        conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND enabled=1",
+                                     (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id))
+                        conn.commit()
+                    return
+                runtime.pop("wait_action_index", None)
+                runtime.pop("wait_deadline", None)
             else:
-                result = _execute_user_automation_action(action)
+                try:
+                    result = _execute_user_automation_action(action)
+                except Exception as action_exc:
+                    if error_policy != "continue":
+                        raise
+                    result = {"action_failed": True, "error_type": type(action_exc).__name__,
+                              "action_type": action.get("type", action.get("target_type", "unknown"))}
             results.append(result)
             index += 1
+            if runtime.pop("sequence_stopped", False):
+                index = len(actions)
             runtime.update({"pending_action_index": index, "pending_action_results": results,
                             "attempts": 0, "retry_after": 0})
             with db() as conn:
                 conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND enabled=1",
                              (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id))
                 conn.commit()
-        confirmed = all(item.get("command_confirmed", True) is True for item in results)
-        outcome = "confirmed" if confirmed else "unconfirmed"
-        reason = "Todas as ações da sequência terminaram" if confirmed else "A sequência terminou; pelo menos um dispositivo não confirmou a leitura"
+        stopped_on_timeout = any(item.get("timed_out") and item.get("on_timeout") == "stop" for item in results)
+        confirmed = all(item.get("command_confirmed", True) is True and not item.get("action_failed")
+                        for item in results)
+        outcome = "failed" if stopped_on_timeout else "confirmed" if confirmed else "unconfirmed"
+        reason = ("A sequência parou porque uma espera excedeu o timeout" if stopped_on_timeout else
+                  "Todas as ações da sequência terminaram" if confirmed else
+                  "A sequência terminou; pelo menos uma ação falhou ou não foi confirmada")
+        branch_decisions = runtime.get("pending_action_branches", [])
         runtime.update({"pending_action": False, "pending_action_index": 0, "pending_action_results": [],
                         "retry_after": 0, "attempts": 0, "last_outcome": outcome,
                         "last_reason": reason, "last_run_at": utcnow()})
         runtime.pop("pending_action_payload", None)
+        runtime.pop("pending_action_branches", None)
         runtime.pop("delay_until", None)
+        runtime.pop("wait_action_index", None)
+        runtime.pop("wait_deadline", None)
         with db() as conn:
             conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=?",
                          (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id))
             _record_user_automation_event(conn, rule_id, name, outcome, reason,
-                                          {"actions": results, "action_count": len(results)})
+                                          {"actions": results, "action_count": len(results),
+                                           "conditional_branches": branch_decisions})
             audit(conn, None, "user_automation.execute", rule_id, outcome,
                   {"action_count": len(actions), "action_types": [item.get("target_type", item.get("type")) for item in actions]})
             conn.commit()
@@ -2246,7 +2306,8 @@ def _execute_user_automation_sequence(rule_id: str, actions: list[dict[str, Any]
                              (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id))
                 _record_user_automation_event(conn, rule_id, str(row["name"]), "failed", reason,
                                               {"error_type": type(exc).__name__, "failed_action_index": action_index,
-                                               "action_type": action_kind, "completed_actions": results})
+                                               "action_type": action_kind, "completed_actions": results,
+                                               "conditional_branches": runtime.get("pending_action_branches", [])})
                 audit(conn, None, "user_automation.execute", rule_id, "failed",
                       {"error_type": type(exc).__name__, "failed_action_index": action_index,
                        "action_type": action_kind})
@@ -2447,10 +2508,13 @@ def _run_user_automations_once() -> dict[str, int]:
             if should_fire:
                 if not retry_pending:
                     try:
+                        actions, branch_decisions = user_automation.resolve_action_plan(actions, telemetry, now)
                         actions = _resolve_user_automation_toggles(actions, telemetry)
-                    except RuntimeError:
+                    except (RuntimeError, ValueError) as exc:
                         runtime.update({"last_outcome": "blocked",
-                                        "last_reason": "Não foi possível obter estado local válido para resolver a ação alternar"})
+                                        "last_reason": ("Não foi possível confirmar o estado local para resolver uma ação alternar"
+                                                        if isinstance(exc, RuntimeError) else
+                                                        "A ramificação condicional guardada não pôde ser avaliada")})
                         with db() as conn:
                             conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND enabled=1 AND runtime_json=?",
                                          (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")),
@@ -2459,6 +2523,7 @@ def _run_user_automations_once() -> dict[str, int]:
                         continue
                     runtime["pending_action"] = True
                     runtime["pending_action_payload"] = actions
+                    runtime["pending_action_branches"] = branch_decisions
                     runtime["pending_action_index"] = 0
                     runtime["pending_action_results"] = []
                     runtime["attempts"] = 0
@@ -5022,6 +5087,28 @@ def energy_categories(session: dict[str, Any] = Depends(require_permission("read
 def _validate_user_automation_capability(rule: dict[str, Any]) -> None:
     caps = _user_automation_capabilities()
     trigger, actions = rule["trigger"], rule["actions"]
+
+    def condition_leaves(node: dict[str, Any]):
+        if node.get("type") in {"and", "or"}:
+            for child in node.get("conditions", []):
+                yield from condition_leaves(child)
+        elif node.get("type") == "not":
+            yield from condition_leaves(node.get("condition", {}))
+        else:
+            yield node
+
+    def action_leaves(items: list[dict[str, Any]]):
+        for action in items:
+            if action.get("type") == "if":
+                yield from condition_leaves(action["condition"])
+                yield from action_leaves(action["then"])
+                yield from action_leaves(action["else"])
+            elif action.get("type") in {"repeat", "parallel"}:
+                yield from action_leaves(action["actions"])
+            elif action.get("type") == "wait":
+                yield from condition_leaves(action["condition"])
+            else:
+                yield action
     for item in rule.get("triggers", [trigger]):
         if item["type"] == "tuya_state" and not any(cap["device_id"] == item["device_id"] and cap["code"] == item["code"] for cap in caps["triggers"]):
             raise HTTPException(422, "automation_trigger_not_available_locally")
@@ -5029,13 +5116,14 @@ def _validate_user_automation_capability(rule: dict[str, Any]) -> None:
             raise HTTPException(422, "automation_solar_schedule_not_available")
         if item["type"] == "weather_state" and not caps.get("weather_supported"):
             raise HTTPException(422, "automation_weather_not_available")
-    for item in [*rule.get("conditions", []), *rule.get("validity", {}).get("conditions", [])]:
+    conditions = [*rule.get("conditions", []), *rule.get("validity", {}).get("conditions", [])]
+    for item in (leaf for condition in conditions for leaf in condition_leaves(condition)):
         if item["type"] == "tuya_state" and not any(cap["device_id"] == item["device_id"] and cap["code"] == item["code"] for cap in caps["triggers"]):
             raise HTTPException(422, "automation_condition_not_available_locally")
         if item["type"] == "weather_state" and not caps.get("weather_supported"):
             raise HTTPException(422, "automation_weather_not_available")
-    for action in actions:
-        if action.get("type") == "delay":
+    for action in action_leaves(actions):
+        if action.get("type") in {"delay", "notification"}:
             continue
         if action.get("type") == "automation":
             with db() as conn:
@@ -5079,7 +5167,7 @@ def create_user_automation(payload: dict[str, Any], session: dict[str, Any] = De
         count = conn.execute("SELECT COUNT(*) FROM user_automation_rules").fetchone()[0]
         if count >= user_automation.MAX_RULES:
             raise HTTPException(409, "automation_limit_reached")
-        logic = {key: rule[key] for key in ("triggers", "trigger_mode", "conditions", "condition_mode", "validity")}
+        logic = {key: rule[key] for key in ("triggers", "trigger_mode", "conditions", "condition_mode", "validity", "error_policy")}
         conn.execute("INSERT INTO user_automation_rules(id,name,enabled,trigger_json,action_json,runtime_json,created_by,created_at,updated_at,logic_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (rule_id, rule["name"], int(rule["enabled"]), json.dumps(rule["trigger"], ensure_ascii=False),
              json.dumps(rule["actions"], ensure_ascii=False), "{}", session["user_id"], stamp, stamp,
@@ -5104,7 +5192,7 @@ def update_user_automation(rule_id: str, payload: dict[str, Any], session: dict[
         old = conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()
         if not old:
             raise HTTPException(404, "automation_not_found")
-        logic = {key: rule[key] for key in ("triggers", "trigger_mode", "conditions", "condition_mode", "validity")}
+        logic = {key: rule[key] for key in ("triggers", "trigger_mode", "conditions", "condition_mode", "validity", "error_policy")}
         conn.execute("UPDATE user_automation_rules SET name=?,enabled=?,trigger_json=?,action_json=?,runtime_json=?,updated_at=?,logic_json=? WHERE id=?",
             (rule["name"], int(rule["enabled"]), json.dumps(rule["trigger"], ensure_ascii=False),
              json.dumps(rule["actions"], ensure_ascii=False), "{}", utcnow(), json.dumps(logic, ensure_ascii=False), rule_id))
@@ -5161,11 +5249,16 @@ def run_user_automation(rule_id: str, session: dict[str, Any] = Depends(require_
                     validity, _user_automation_telemetry(), datetime.now().astimezone()):
                 raise HTTPException(409, "automation_validity_not_met")
         try:
-            actions = _resolve_user_automation_toggles(actions, _user_automation_telemetry())
+            telemetry = _user_automation_telemetry()
+            actions, branch_decisions = user_automation.resolve_action_plan(actions, telemetry, datetime.now().astimezone())
+            actions = _resolve_user_automation_toggles(actions, telemetry)
         except RuntimeError as exc:
             raise HTTPException(409, "automation_toggle_state_unavailable") from exc
+        except ValueError as exc:
+            raise HTTPException(409, "automation_condition_evaluation_failed") from exc
         previous_runtime = row["runtime_json"]
         runtime.update({"pending_action": True, "pending_action_payload": actions,
+                        "pending_action_branches": branch_decisions,
                         "pending_action_index": 0, "pending_action_results": [],
                         "attempts": 0, "retry_after": 0, "last_outcome": "queued",
                         "last_reason": "Execução manual colocada na fila", "last_run_at": utcnow()})
@@ -5173,7 +5266,8 @@ def run_user_automation(rule_id: str, session: dict[str, Any] = Depends(require_
                               (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id, previous_runtime))
         if cursor.rowcount != 1:
             raise HTTPException(409, "automation_run_state_changed")
-        audit(conn, session["user_id"], "user_automation.run", rule_id, "queued", {"action_count": len(actions)})
+        audit(conn, session["user_id"], "user_automation.run", rule_id, "queued",
+              {"action_count": len(actions), "conditional_branches": branch_decisions})
         conn.commit()
     return {"queued": True, "rule_id": rule_id}
 

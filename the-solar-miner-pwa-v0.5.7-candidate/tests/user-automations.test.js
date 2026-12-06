@@ -104,9 +104,10 @@ test("automation Then section saves configured actions and returns to the correc
   assert.match(app, /automation-tap-task/);
   for (const title of ["Controlar um dispositivo", "Selecionar \/ ativar automatismos", "Atrasar a ação", "Enviar notificação", "Alterar modo de ativação"]) assert.ok(app.includes(title), `Then action ${title} is available`);
   assert.match(app, /action-select:/);
-  assert.match(app, /userAutomationPreviewActions\.push\(/);
+  assert.match(app, /function appendAutomationAction\(action\)/);
+  assert.match(app, /userAutomationPreviewActions\[userAutomationPreviewActions\.length\]=action/);
   assert.match(app, /data-automation-remove-action=/);
-  assert.match(app, /userAutomationActionReturnView=userAutomationPreviewTrigger\?\.type==="manual"\?"tap":"status-conditions"/);
+  assert.match(app, /userAutomationActionReturnView=userAutomationIfDraft\?"action-if":userAutomationPreviewTrigger\?\.type==="manual"\?"tap":"status-conditions"/);
   assert.match(app, /createGatewayUserAutomation\(payload\)/);
   assert.match(app, /updateGatewayUserAutomation\(userAutomationEditingId,payload\)/);
 });
@@ -140,7 +141,7 @@ test("status-device selector filters favorites, configured divisions, then all d
 });
 
 test("static cache is versioned for the current Owner admin release", () => {
-  const expectedCache = `the-solar-miner-static-v${pwaPackage.version}-automation-execution-traces`;
+  const expectedCache = `the-solar-miner-static-v${pwaPackage.version}-automation-actions`;
   assert.ok(worker.includes(expectedCache), `service worker cache must match embedded PWA ${pwaPackage.version}`);
 });
 

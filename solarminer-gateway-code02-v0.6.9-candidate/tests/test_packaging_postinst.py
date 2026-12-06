@@ -207,9 +207,12 @@ def test_read_only_source_snapshot_is_shipped_at_the_path_used_by_intelligence()
 
 def test_gateway_release_version_is_consistent_across_package_entrypoints():
     root = Path(__file__).parents[1]
-    assert "Version: 0.6.307" in (root / "packaging" / "control").read_text(encoding="utf-8")
-    assert 'PACKAGE_VERSION = "0.6.307"' in (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
-    assert "TARGET_VERSION=0.6.307" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
+    app = (root / "src" / "solarminer_gateway" / "app.py").read_text(encoding="utf-8")
+    version_line = next(line for line in app.splitlines() if line.startswith("PACKAGE_VERSION = "))
+    version = version_line.split('"', 2)[1]
+    assert f"Version: {version}" in (root / "packaging" / "control").read_text(encoding="utf-8")
+    assert f"PACKAGE_VERSION = \"{version}\"" in app
+    assert f"TARGET_VERSION={version}" in (root / "packaging" / "repair-existing-from-usb.sh").read_text(encoding="utf-8")
 
 
 def test_debian_package_builder_sets_installed_size_and_release_verifies_it():

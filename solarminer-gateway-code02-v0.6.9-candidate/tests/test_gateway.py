@@ -149,6 +149,89 @@ def test_sequence_delay_persists_due_time_without_sleeping_in_a_worker(client):
     assert runtime["delay_until"] > time.time()
 
 
+def test_wait_action_persists_until_condition_is_met_and_resumes(client, monkeypatch):
+    owner, private, _ = create_owner(client)
+    signed_in = login(client, owner, private)
+    headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+    monkeypatch.setattr(gateway, "_validate_user_automation_capability", lambda rule: None)
+    telemetry = {"__weather__": {"temperature_c": 5, "observed_at": gateway.utcnow()}}
+    monkeypatch.setattr(gateway, "_user_automation_telemetry", lambda: telemetry)
+    action = {"type": "wait", "condition": {"type": "weather_state", "field": "temperature_c",
+              "operator": "gt", "value": 10}, "timeout_seconds": 300, "on_timeout": "continue"}
+    created = client.post("/api/v1/automations", headers=headers, json={
+        "name": "Esperar temperatura", "trigger": {"type": "manual"},
+        "actions": [action], "enabled": True,
+    })
+    assert created.status_code == 200, created.text
+    rule_id = created.json()["rule"]["id"]
+    assert client.post(f"/api/v1/automations/{rule_id}/run", headers=headers, json={}).status_code == 200
+
+    gateway._execute_user_automation_sequence(rule_id, [action])
+    with gateway.db() as conn:
+        runtime = json.loads(conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()[0])
+    assert runtime["pending_action"] is True
+    assert runtime["pending_action_index"] == 0
+    assert runtime["wait_deadline"] > time.time()
+
+    telemetry["__weather__"] = {"temperature_c": 15, "observed_at": gateway.utcnow()}
+    gateway._execute_user_automation_sequence(rule_id, [action])
+    with gateway.db() as conn:
+        runtime = json.loads(conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()[0])
+        event = gateway.user_automation.history(conn, 1)[0]
+    assert runtime["pending_action"] is False
+    assert event["details"]["actions"] == [{"wait_completed": True, "condition_met": True}]
+
+
+def test_local_notification_action_is_saved_in_automation_run_history(client, monkeypatch):
+    owner, private, _ = create_owner(client)
+    signed_in = login(client, owner, private)
+    headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+    monkeypatch.setattr(gateway, "_validate_user_automation_capability", lambda rule: None)
+    action = {"type": "notification", "title": "SolarMiner", "message": "Excedente disponível"}
+    created = client.post("/api/v1/automations", headers=headers, json={
+        "name": "Avisar excedente", "trigger": {"type": "manual"},
+        "actions": [action], "enabled": True,
+    })
+    assert created.status_code == 200, created.text
+    rule_id = created.json()["rule"]["id"]
+    assert client.post(f"/api/v1/automations/{rule_id}/run", headers=headers, json={}).status_code == 200
+
+    gateway._execute_user_automation_sequence(rule_id, [action])
+    with gateway.db() as conn:
+        event = gateway.user_automation.history(conn, 1)[0]
+    assert event["details"]["actions"] == [{"command_confirmed": True,
+        "notification_created": True, "title": "SolarMiner", "message": "Excedente disponível"}]
+
+
+def test_parallel_automation_dispatches_only_explicit_tuya_targets(monkeypatch):
+    import threading
+
+    calls = []
+    lock = threading.Lock()
+    monkeypatch.setattr(gateway.hardware_integrations, "load_config", lambda: {"tuya": {}})
+    monkeypatch.setattr(gateway.hardware_integrations, "control_tuya_switch",
+                        lambda config, device_id, on, code=None: {"state_confirmed": True})
+
+    def dispatch(provider, device_id, command):
+        command()
+        with lock:
+            calls.append((provider, device_id))
+        return {"state_confirmed": True, "observed_state": True}
+
+    monkeypatch.setattr(gateway, "_smart_device_engine_command", dispatch)
+    action = {"type": "parallel", "actions": [
+        {"target_type": "tuya", "operation": "switch", "device_id": "device-a", "code": "switch", "on": True},
+        {"target_type": "tuya", "operation": "switch", "device_id": "device-b", "code": "switch", "on": False},
+    ]}
+    result = gateway._execute_user_automation_action(action)
+    assert result["command_confirmed"] is True
+    assert result["parallel_results"] == [
+        {"command_confirmed": True, "requested_on": True, "observed_on": True, "transport": "tuya_lan"},
+        {"command_confirmed": True, "requested_on": False, "observed_on": True, "transport": "tuya_lan"},
+    ]
+    assert sorted(calls) == [("tuya", "device-a"), ("tuya", "device-b")]
+
+
 def test_state_trigger_can_fire_after_schedule_trigger_already_ran_today(client, monkeypatch):
     from datetime import datetime, timezone
 
@@ -168,12 +251,13 @@ def test_state_trigger_can_fire_after_schedule_trigger_already_ran_today(client,
             return FakeFuture()
 
     monkeypatch.setattr(gateway, "datetime", FixedDateTime)
+    monkeypatch.setattr(gateway.user_automation.time, "time", lambda: fixed_now.timestamp())
     monkeypatch.setattr(gateway, "_user_automation_executor", FakeExecutor())
     monkeypatch.setattr(gateway, "_user_automation_futures", {})
     monkeypatch.setattr(gateway, "_user_automation_telemetry", lambda: {
         "device-1": {"connection_state": "local_responded", "verified": True,
                      "measurement_valid": True, "device_engine_managed": True,
-                     "observed_at": datetime.now(timezone.utc).isoformat(),
+                     "observed_at": fixed_now.isoformat(),
                      "status": [{"code": "switch", "value": True}]}})
     schedule = {"type": "schedule", "event": "fixed", "at": "20:15", "weekdays": list(range(7)), "offset_minutes": 0, "repeat": "daily"}
     state = {"type": "tuya_state", "device_id": "device-1", "code": "switch", "operator": "eq", "value": True, "for_seconds": 0}
