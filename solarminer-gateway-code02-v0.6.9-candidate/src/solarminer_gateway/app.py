@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.310"
+PACKAGE_VERSION = "0.6.311"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -2479,7 +2479,14 @@ def _run_user_automations_once() -> dict[str, int]:
             bounded_scope = validity.get("window", "all_day") != "all_day" or bool(validity.get("conditions"))
             scope_ended = (bounded_scope and not scope_valid and runtime.get("scope_active") is True
                            and runtime.get("pending_action") is not True)
-            scope_restore_actions = (_user_automation_reversal(actions, runtime.get("scope_baseline", {}))
+            # Store the already-resolved branch when a bounded rule first runs.
+            # Re-evaluating the original IF/ELSE tree after the scope ends can
+            # select a different branch (or no top-level switch at all), leaving
+            # a device in the state applied while the scope was active.
+            scope_actions = runtime.get("scope_actions")
+            if not isinstance(scope_actions, list):
+                scope_actions = actions
+            scope_restore_actions = (_user_automation_reversal(scope_actions, runtime.get("scope_baseline", {}))
                                      if scope_ended else [])
             stamp = utcnow()
             try: retry_after = float(runtime.get("retry_after", 0) or 0)
@@ -2506,6 +2513,7 @@ def _run_user_automations_once() -> dict[str, int]:
             if scope_ended:
                 runtime["scope_active"] = False
                 runtime["scope_baseline"] = {}
+                runtime.pop("scope_actions", None)
                 if scope_restore_actions:
                     actions = scope_restore_actions
                     should_fire = True
@@ -2540,6 +2548,11 @@ def _run_user_automations_once() -> dict[str, int]:
                         if bounded_scope:
                             runtime["scope_active"] = True
                             runtime["scope_baseline"] = _user_automation_baseline(actions, telemetry)
+                            runtime["scope_actions"] = [
+                                item for item in actions
+                                if isinstance(item, dict) and item.get("target_type") in {"tuya", "shelly"}
+                                and item.get("operation") == "switch"
+                            ]
                         if state_trigger_ready:
                             runtime["fired_for_condition"] = True
                 actions = runtime.get("pending_action_payload") if isinstance(runtime.get("pending_action_payload"), list) else actions
