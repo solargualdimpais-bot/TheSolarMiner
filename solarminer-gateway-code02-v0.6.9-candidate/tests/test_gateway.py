@@ -110,7 +110,7 @@ def test_manual_run_endpoint_rejects_automatic_rules(client):
     headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
     created = client.post("/api/v1/automations", headers=headers, json={
         "name": "Regra agendada de teste",
-        "trigger": {"type": "schedule", "at": "23:55", "weekdays": [0, 1, 2, 3, 4, 5, 6]},
+        "trigger": {"type": "schedule", "event": "fixed", "at": "23:55", "weekdays": [0, 1, 2, 3, 4, 5, 6]},
         "actions": [{"type": "delay", "seconds": 1}],
         "enabled": True,
     })
