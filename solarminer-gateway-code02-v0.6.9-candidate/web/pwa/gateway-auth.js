@@ -714,6 +714,10 @@ export async function deleteGatewayUserAutomation(id) {
   if (typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id)) throw new Error("Automatismo inválido.");
   return gatewayApi(`/api/v1/automations/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
+export async function runGatewayUserAutomation(id) {
+  if (typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id)) throw new Error("Automatismo inválido.");
+  return gatewayApi(`/api/v1/automations/${encodeURIComponent(id)}/run`, { method: "POST", body: {} });
+}
 export async function dryRunGatewayUserAutomation(rule) {
   if (!rule || typeof rule !== "object") throw new Error("Automatismo inválido.");
   return gatewayApi("/api/v1/automations/dry-run", { method: "POST", body: rule });

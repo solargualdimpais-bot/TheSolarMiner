@@ -56,7 +56,11 @@ def validate_rule(payload: Any) -> dict[str, Any]:
     if not isinstance(trigger, dict) or not isinstance(actions, list) or not 1 <= len(actions) <= MAX_ACTIONS:
         raise ValueError("automation_trigger_or_action_invalid")
     kind = trigger.get("type")
-    if kind == "tuya_state":
+    if kind == "manual":
+        if set(trigger) != {"type"}:
+            raise ValueError("automation_manual_trigger_invalid")
+        trigger = {"type": "manual"}
+    elif kind == "tuya_state":
         if set(trigger) - {"type", "device_id", "code", "operator", "value", "for_seconds"}:
             raise ValueError("automation_trigger_fields_invalid")
         if not isinstance(trigger.get("device_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", trigger["device_id"]):
@@ -78,9 +82,10 @@ def validate_rule(payload: Any) -> dict[str, Any]:
     elif kind == "schedule":
         allowed_schedule = {"type", "event", "at", "offset_minutes", "weekdays", "repeat"}
         event = trigger.get("event", "fixed")
+        scheduled_at = trigger.get("at")
         if set(trigger) - allowed_schedule or event not in {"fixed", "sunrise", "sunset"}:
             raise ValueError("automation_schedule_invalid")
-        if event == "fixed" and (not isinstance(trigger.get("at"), str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", trigger["at"])):
+        if event == "fixed" and (not isinstance(scheduled_at, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", scheduled_at)):
             raise ValueError("automation_schedule_invalid")
         offset = trigger.get("offset_minutes", 0)
         if isinstance(offset, bool) or not isinstance(offset, int) or not -1439 <= offset <= 1439:
@@ -92,7 +97,7 @@ def validate_rule(payload: Any) -> dict[str, Any]:
         if repeat not in {"once", "daily", "weekdays", "custom"}:
             raise ValueError("automation_schedule_repeat_invalid")
         trigger = {"type": kind, "event": event, "weekdays": sorted(set(days)), "offset_minutes": offset, "repeat": repeat}
-        if event == "fixed": trigger["at"] = trigger["at"]
+        if event == "fixed": trigger["at"] = scheduled_at
     elif kind == "weather_state":
         trigger = _validate_condition(trigger)
     else:
@@ -158,6 +163,8 @@ def validate_rule(payload: Any) -> dict[str, Any]:
         if not isinstance(candidate, dict): raise ValueError("automation_triggers_invalid")
         if candidate == trigger: normalized_triggers.append(trigger); continue
         normalized_triggers.append(_validate_trigger(candidate))
+    if any(item.get("type") == "manual" for item in normalized_triggers) and normalized_triggers != [{"type": "manual"}]:
+        raise ValueError("automation_manual_trigger_exclusive")
     trigger_mode = payload.get("trigger_mode", "any")
     if trigger_mode not in {"all", "any"}: raise ValueError("automation_trigger_mode_invalid")
     conditions = payload.get("conditions", [])
@@ -211,6 +218,10 @@ def _validate_trigger(trigger: Any) -> dict[str, Any]:
     if not isinstance(trigger, dict):
         raise ValueError("automation_trigger_invalid")
     kind = trigger.get("type")
+    if kind == "manual":
+        if set(trigger) != {"type"}:
+            raise ValueError("automation_manual_trigger_invalid")
+        return {"type": "manual"}
     if kind == "schedule":
         event = trigger.get("event", "fixed")
         if set(trigger) - {"type", "event", "at", "offset_minutes", "weekdays", "repeat"} or event not in {"fixed", "sunrise", "sunset"}:
@@ -310,6 +321,8 @@ def evaluate_validity(validity: dict[str, Any], telemetry: dict[str, Any], now: 
 
 
 def evaluate_trigger(trigger: dict[str, Any], telemetry: dict[str, Any], now: datetime) -> tuple[bool, str]:
+    if trigger.get("type") == "manual":
+        return False, "A aguardar execução manual"
     if trigger.get("type") == "weather_state":
         matched = evaluate_condition(trigger, telemetry, now)
         return matched, "Condição meteorológica verdadeira" if matched else "Condição meteorológica não confirmada"

@@ -21,8 +21,23 @@ test("automation actions can be added in order, including delay and other-rule a
   assert.match(engine, /evaluation_interval_seconds": 1/);
 });
 
+test("manual actions are saved and dispatched through the Gateway runner", () => {
+  for (const text of ["type:\"manual\"", "data-user-auto=\"run\"", "runGatewayUserAutomation", "automation_manual_trigger_exclusive", "/run"]) {
+    assert.ok(`${pwa} ${engine} ${schema}`.includes(text), `missing ${text}`);
+  }
+  assert.match(engine, /automation_run_in_progress/);
+  assert.match(engine, /automation_disabled/);
+});
+
+test("unsupported starters are visibly disabled instead of appearing executable", () => {
+  for (const text of ["o Gateway não recebe eventos de localização", "não existe integração de alarme", "não há serviço de notificações ligado ao Gateway", "row.disabled?`<span class=\"source-tag\">Indisponível</span>`"]) {
+    assert.ok(pwa.includes(text), `missing ${text}`);
+  }
+});
+
 test("schedule rule persistence carries recurrence and combines scope with trigger mode", () => {
-  assert.match(pwa, /trigger_mode:userAutomationConditionMode,validity,actions,enabled:true/);
+  assert.match(pwa, /trigger_mode:userAutomationConditionMode,validity,actions,enabled:userAutomationEditingId\?/);
+  assert.match(pwa, /\?\?true\):true/);
   assert.match(pwa, /repeat:draft\.repeat\|\|"daily"/);
   assert.match(schema, /automation_schedule_repeat_invalid/);
   assert.match(schema, /weather_state/);

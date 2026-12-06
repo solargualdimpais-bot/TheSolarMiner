@@ -74,6 +74,52 @@ def test_owner_terminal_diagnostics_reports_runtime_capabilities(client):
     assert result["available"] is (result["pty_available"] and result["shell_available"])
 
 
+def test_manual_automation_run_is_queued_once_and_requires_enabled_manual_rule(client):
+    owner, private, _ = create_owner(client)
+    signed_in = login(client, owner, private)
+    headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+    created = client.post("/api/v1/automations", headers=headers, json={
+        "name": "Rotina manual de teste",
+        "trigger": {"type": "manual"},
+        "actions": [{"type": "delay", "seconds": 120}],
+        "enabled": True,
+    })
+    assert created.status_code == 200, created.text
+    rule_id = created.json()["rule"]["id"]
+
+    first = client.post(f"/api/v1/automations/{rule_id}/run", headers=headers, json={})
+    assert first.status_code == 200, first.text
+    assert first.json()["queued"] is True
+
+    duplicate = client.post(f"/api/v1/automations/{rule_id}/run", headers=headers, json={})
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"] == "automation_run_in_progress"
+
+    with gateway.db() as conn:
+        conn.execute("UPDATE user_automation_rules SET enabled=0,runtime_json='{}' WHERE id=?", (rule_id,))
+        conn.commit()
+
+    disabled = client.post(f"/api/v1/automations/{rule_id}/run", headers=headers, json={})
+    assert disabled.status_code == 409
+    assert disabled.json()["detail"] == "automation_disabled"
+
+
+def test_manual_run_endpoint_rejects_automatic_rules(client):
+    owner, private, _ = create_owner(client)
+    signed_in = login(client, owner, private)
+    headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+    created = client.post("/api/v1/automations", headers=headers, json={
+        "name": "Regra agendada de teste",
+        "trigger": {"type": "schedule", "event": "fixed", "at": "23:55", "weekdays": [0, 1, 2, 3, 4, 5, 6]},
+        "actions": [{"type": "delay", "seconds": 1}],
+        "enabled": True,
+    })
+    assert created.status_code == 200, created.text
+    response = client.post(f"/api/v1/automations/{created.json()['rule']['id']}/run", headers=headers, json={})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "automation_not_manual"
+
+
 def test_shelly_blu_scan_observation_is_bound_to_bridge_and_expires(client):
     device = {"mac": "AA:BB:CC:DD:EE:01", "bridge_mac": "AA:BB:CC:DD:EE:40",
               "name": "SBHT-003C", "rssi": -55, "values": []}

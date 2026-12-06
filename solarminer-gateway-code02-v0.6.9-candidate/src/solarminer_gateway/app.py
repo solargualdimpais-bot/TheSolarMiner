@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.304"
+PACKAGE_VERSION = "0.6.305"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -5024,6 +5024,49 @@ def delete_user_automation(rule_id: str, session: dict[str, Any] = Depends(requi
         audit(conn, session["user_id"], "user_automation.delete", rule_id, "success", {})
         conn.commit()
     return {"deleted": True, "id": rule_id}
+
+
+@app.post("/api/v1/automations/{rule_id}/run")
+def run_user_automation(rule_id: str, session: dict[str, Any] = Depends(require_permission("manage_gateway"))) -> dict[str, Any]:
+    """Queue one manual automation run; device actions still use the normal local engine."""
+    if not re.fullmatch(r"[0-9a-f-]{36}", rule_id):
+        raise HTTPException(404, "automation_not_found")
+    with db() as conn:
+        _require_owner(session, conn)
+        row = conn.execute("SELECT name,enabled,trigger_json,action_json,logic_json,runtime_json FROM user_automation_rules WHERE id=?", (rule_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "automation_not_found")
+        if not row["enabled"]:
+            raise HTTPException(409, "automation_disabled")
+        trigger = user_automation._json(row["trigger_json"])
+        logic = user_automation._json(row["logic_json"])
+        if not isinstance(trigger, dict) or trigger.get("type") != "manual":
+            raise HTTPException(409, "automation_not_manual")
+        runtime = user_automation._json(row["runtime_json"])
+        if not isinstance(runtime, dict):
+            runtime = {}
+        if runtime.get("pending_action") is True:
+            raise HTTPException(409, "automation_run_in_progress")
+        actions = user_automation._json(row["action_json"])
+        if not isinstance(actions, list) or not actions:
+            raise HTTPException(409, "automation_actions_missing")
+        validity = logic.get("validity") if isinstance(logic, dict) else None
+        if isinstance(validity, dict) and (validity.get("window", "all_day") != "all_day" or validity.get("conditions")):
+            if not user_automation.evaluate_validity(
+                    validity, _user_automation_telemetry(), datetime.now().astimezone()):
+                raise HTTPException(409, "automation_validity_not_met")
+        previous_runtime = row["runtime_json"]
+        runtime.update({"pending_action": True, "pending_action_payload": actions,
+                        "pending_action_index": 0, "pending_action_results": [],
+                        "attempts": 0, "retry_after": 0, "last_outcome": "queued",
+                        "last_reason": "Execução manual colocada na fila", "last_run_at": utcnow()})
+        cursor = conn.execute("UPDATE user_automation_rules SET runtime_json=? WHERE id=? AND enabled=1 AND runtime_json=?",
+                              (json.dumps(runtime, ensure_ascii=False, separators=(",", ":")), rule_id, previous_runtime))
+        if cursor.rowcount != 1:
+            raise HTTPException(409, "automation_run_state_changed")
+        audit(conn, session["user_id"], "user_automation.run", rule_id, "queued", {"action_count": len(actions)})
+        conn.commit()
+    return {"queued": True, "rule_id": rule_id}
 
 
 @app.post("/api/v1/automations/dry-run")
