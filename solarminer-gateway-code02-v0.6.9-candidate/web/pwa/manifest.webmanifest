@@ -2,7 +2,7 @@
   "id": ".",
   "name": "The Solar Miner",
   "short_name": "Solar Miner",
-  "description": "The Solar Miner PWA v0.5.227: estado e diagnóstico detalhado dos automatismos.",
+  "description": "The Solar Miner PWA v0.5.228: ações compostas, esperas, repetições e execução paralela dos automatismos.",
   "lang": "pt-PT",
   "start_url": "./",
   "scope": "./",

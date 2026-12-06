@@ -40,19 +40,32 @@ test("manual actions are saved and dispatched through the Gateway runner", () =>
 });
 
 test("unsupported starters are visibly disabled instead of appearing executable", () => {
-  for (const text of ["o Gateway não recebe eventos de localização", "não existe integração de alarme", "não há serviço de notificações ligado ao Gateway", "row.disabled?`<span class=\"source-tag\">Indisponível</span>`"]) {
+  for (const text of ["o Gateway não recebe eventos de localização", "não existe integração de alarme", "não existe fonte local de alertas de emergência", "row.disabled?`<span class=\"source-tag\">Indisponível</span>", "Não envia notificações push para o telemóvel."]) {
     assert.ok(pwa.includes(text), `missing ${text}`);
   }
 });
 
 test("schedule rule persistence carries recurrence and combines scope with trigger mode", () => {
-  assert.match(pwa, /trigger_mode:userAutomationConditionMode,validity,actions,enabled:userAutomationEditingId\?/);
+  assert.match(pwa, /trigger_mode:userAutomationConditionMode,validity,error_policy:.*actions,enabled:userAutomationEditingId\?/);
   assert.match(pwa, /\?\?true\):true/);
   assert.match(pwa, /repeat:draft\.repeat\|\|"daily"/);
   assert.match(schema, /automation_schedule_repeat_invalid/);
   assert.match(schema, /weather_state/);
   assert.match(engine, /scope_ended/);
   assert.match(engine, /_user_automation_reversal/);
+});
+
+test("wait, repeat, parallel, notification and failure policy are wired through editor and runtime", () => {
+  for (const text of ["action-wait", "wait-save", "action-repeat", "action-parallel", "flow-save",
+    "action-notification", "notification-save", "userAutomationActionConfigDraft", "data-automation-error-policy"])
+    assert.ok(pwa.includes(text), `missing ${text}`);
+  assert.match(schema, /automation_wait_invalid/);
+  assert.match(schema, /automation_repeat_invalid/);
+  assert.match(schema, /automation_parallel_requires_idempotent_actions/);
+  assert.match(schema, /automation_notification_invalid/);
+  assert.match(engine, /wait_action_index/);
+  assert.match(engine, /notification_created/);
+  assert.match(engine, /ThreadPoolExecutor\(max_workers=min\(4, len\(action\["actions"\]\)\)/);
 });
 
 test("automation list explains multiple starters and exposes the latest decision trace", () => {

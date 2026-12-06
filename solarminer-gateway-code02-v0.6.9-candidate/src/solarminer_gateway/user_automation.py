@@ -16,6 +16,8 @@ MAX_NAME = 100
 MAX_FOR_SECONDS = 86400
 MAX_ACTIONS = 256
 MAX_ACTION_DEPTH = 4
+MAX_REPEAT_COUNT = 20
+MAX_PARALLEL_ACTIONS = 8
 MAX_CONDITION_DEPTH = 6
 MAX_CONDITION_NODES = 64
 OPERATORS = {"eq", "ne", "gt", "gte", "lt", "lte"}
@@ -47,7 +49,7 @@ def _finite_number(value: Any) -> bool:
 
 
 def validate_rule(payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict) or set(payload) - {"name", "trigger", "triggers", "trigger_mode", "conditions", "condition_mode", "validity", "action", "actions", "enabled"}:
+    if not isinstance(payload, dict) or set(payload) - {"name", "trigger", "triggers", "trigger_mode", "conditions", "condition_mode", "validity", "action", "actions", "enabled", "error_policy"}:
         raise ValueError("automation_payload_invalid")
     name = payload.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_NAME:
@@ -154,9 +156,13 @@ def validate_rule(payload: Any) -> dict[str, Any]:
     if window == "custom": validity.update({"start": start, "end": end})
     if not isinstance(payload.get("enabled", False), bool):
         raise ValueError("automation_enabled_invalid")
+    error_policy = payload.get("error_policy", "stop")
+    if error_policy not in {"stop", "continue"}:
+        raise ValueError("automation_error_policy_invalid")
     return {"name": name.strip(), "trigger": trigger, "triggers": normalized_triggers,
             "trigger_mode": trigger_mode, "conditions": normalized_conditions,
             "condition_mode": condition_mode, "validity": validity, "actions": normalized_actions,
+            "error_policy": error_policy,
             "action": next((item for item in normalized_actions if item.get("type") != "delay"), normalized_actions[0]),
             "enabled": bool(payload.get("enabled", False))}
 
@@ -178,6 +184,45 @@ def _validate_action(action: Any, depth: int, budget: list[int], condition_budge
         return {"type": "if", "condition": condition,
                 "then": [_validate_action(item, depth + 1, budget, condition_budget) for item in then_actions],
                 "else": [_validate_action(item, depth + 1, budget, condition_budget) for item in else_actions]}
+    if action.get("type") == "wait":
+        if set(action) != {"type", "condition", "timeout_seconds", "on_timeout"}:
+            raise ValueError("automation_wait_invalid")
+        timeout = action.get("timeout_seconds")
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 86400:
+            raise ValueError("automation_wait_invalid")
+        on_timeout = action.get("on_timeout", "continue")
+        if on_timeout not in {"continue", "stop"}:
+            raise ValueError("automation_wait_invalid")
+        return {"type": "wait", "condition": _validate_condition(action["condition"], 0, condition_budget),
+                "timeout_seconds": timeout, "on_timeout": on_timeout}
+    if action.get("type") in {"repeat", "parallel"}:
+        kind = action["type"]
+        required = {"type", "actions", "count"} if kind == "repeat" else {"type", "actions"}
+        nested = action.get("actions")
+        if (not isinstance(nested, list) or not nested or
+                len(nested) > (MAX_ACTIONS if kind == "repeat" else MAX_PARALLEL_ACTIONS) or
+                (kind == "parallel" and len(nested) < 2)):
+            raise ValueError(f"automation_{kind}_invalid")
+        count = action.get("count", 1)
+        if kind == "repeat" and (set(action) != required or isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= MAX_REPEAT_COUNT):
+            raise ValueError("automation_repeat_invalid")
+        if kind == "parallel" and set(action) != required:
+            raise ValueError("automation_parallel_invalid")
+        children = [_validate_action(item, depth + 1, budget, condition_budget) for item in nested]
+        if kind == "parallel" and any(
+                item.get("target_type") not in {"tuya", "shelly"} or
+                item.get("operation") not in {"switch", "setting", "brightness"}
+                for item in children):
+            raise ValueError("automation_parallel_requires_idempotent_actions")
+        return {"type": kind, "actions": children, **({"count": count} if kind == "repeat" else {})}
+    if action.get("type") == "notification":
+        if set(action) != {"type", "title", "message"}:
+            raise ValueError("automation_notification_invalid")
+        title, message = action.get("title"), action.get("message")
+        if (not isinstance(title, str) or not title.strip() or len(title.strip()) > 100 or
+                not isinstance(message, str) or not message.strip() or len(message.strip()) > 500):
+            raise ValueError("automation_notification_invalid")
+        return {"type": "notification", "title": title.strip(), "message": message.strip()}
     if action.get("type") == "delay":
         seconds = action.get("seconds")
         if set(action) != {"type", "seconds"} or isinstance(seconds, bool) or not isinstance(seconds, int) or not 1 <= seconds <= 86400:
@@ -393,6 +438,9 @@ def resolve_action_plan(actions: list[dict[str, Any]], telemetry: dict[str, Any]
                                   "matched": matched, "branch": "then" if matched else "else"})
                 branch = item["then"] if matched else item["else"]
                 visit(branch, depth + 1)
+            elif item.get("type") == "repeat":
+                for _ in range(item["count"]):
+                    visit(item["actions"], depth + 1)
             else:
                 resolved.append(item)
                 if len(resolved) > MAX_ACTIONS:
@@ -541,6 +589,7 @@ def list_rules(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                        "trigger_mode": logic.get("trigger_mode", "any"),
                        "conditions": logic.get("conditions", []),
                        "condition_mode": logic.get("condition_mode", "all"),
+                       "error_policy": logic.get("error_policy", "stop"),
                        "validity": logic.get("validity", {"window": "all_day", "conditions": [], "condition_mode": "all"}),
                        "actions": _json(row["action_json"]),
                        "last_outcome": runtime.get("last_outcome"), "last_reason": runtime.get("last_reason"),

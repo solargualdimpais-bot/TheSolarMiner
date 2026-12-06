@@ -144,6 +144,43 @@ def test_condition_node_budget_is_shared_across_conditional_actions():
         user_automation.validate_rule(valid_rule(actions=[action] * (user_automation.MAX_CONDITION_NODES + 1)))
 
 
+def test_wait_action_requires_bounded_timeout_and_supported_condition():
+    condition = {"type": "weather_state", "field": "temperature_c", "operator": "gt", "value": 10}
+    normalized = user_automation.validate_rule(valid_rule(actions=[{
+        "type": "wait", "condition": condition, "timeout_seconds": 300, "on_timeout": "continue"}]))
+    assert normalized["actions"][0]["timeout_seconds"] == 300
+    with pytest.raises(ValueError, match="automation_wait_invalid"):
+        user_automation.validate_rule(valid_rule(actions=[{
+            "type": "wait", "condition": condition, "timeout_seconds": 0, "on_timeout": "continue"}]))
+
+
+def test_repeat_action_is_bounded_and_expands_to_durable_linear_queue():
+    action = {"type": "delay", "seconds": 1}
+    rule = user_automation.validate_rule(valid_rule(actions=[{"type": "repeat", "count": 3, "actions": [action]}]))
+    resolved, _ = user_automation.resolve_action_plan(rule["actions"], {}, datetime.now().astimezone())
+    assert resolved == [action, action, action]
+    with pytest.raises(ValueError, match="automation_repeat_invalid"):
+        user_automation.validate_rule(valid_rule(actions=[{"type": "repeat", "count": 21, "actions": [action]}]))
+
+
+def test_parallel_action_rejects_toggle_and_unbounded_branches():
+    switch = {"target_type": "tuya", "operation": "switch", "device_id": "device-a", "code": "switch", "on": True}
+    toggle = {"target_type": "tuya", "operation": "toggle", "device_id": "device-b", "code": "switch"}
+    with pytest.raises(ValueError, match="automation_parallel_requires_idempotent_actions"):
+        user_automation.validate_rule(valid_rule(actions=[{"type": "parallel", "actions": [switch, toggle]}]))
+    with pytest.raises(ValueError, match="automation_parallel_invalid"):
+        user_automation.validate_rule(valid_rule(actions=[{"type": "parallel", "actions": [switch]}]))
+
+
+def test_local_notification_and_rule_error_policy_are_validated():
+    rule = user_automation.validate_rule(valid_rule(actions=[{
+        "type": "notification", "title": "Alerta", "message": "Temperatura elevada"}], error_policy="continue"))
+    assert rule["error_policy"] == "continue"
+    assert rule["actions"][0]["message"] == "Temperatura elevada"
+    with pytest.raises(ValueError, match="automation_error_policy_invalid"):
+        user_automation.validate_rule(valid_rule(error_policy="ignore"))
+
+
 def test_validate_rule_persists_multiple_triggers_and_validity_scope():
     trigger = {"type": "tuya_state", "device_id": "device-3", "code": "presence", "operator": "eq", "value": True}
     payload = valid_rule(
