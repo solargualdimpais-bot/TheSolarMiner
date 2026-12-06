@@ -185,6 +185,16 @@ def test_evaluate_schedule_uses_gateway_local_weekday_and_time():
     assert user_automation.evaluate_trigger(trigger, {}, monday.replace(day=10)) == (False, "Fora do horário configurado")
 
 
+def test_validate_fixed_schedule_preserves_time():
+    rule = user_automation.validate_rule({
+        "name": "Agenda válida",
+        "trigger": {"type": "schedule", "event": "fixed", "at": "23:55", "weekdays": [0, 1, 2, 3, 4, 5, 6]},
+        "actions": [{"type": "delay", "seconds": 1}],
+        "enabled": True,
+    })
+    assert rule["trigger"]["at"] == "23:55"
+
+
 def test_schema_persists_rules_and_execution_history():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row

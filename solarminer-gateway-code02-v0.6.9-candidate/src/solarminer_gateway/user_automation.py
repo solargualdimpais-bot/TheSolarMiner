@@ -82,9 +82,10 @@ def validate_rule(payload: Any) -> dict[str, Any]:
     elif kind == "schedule":
         allowed_schedule = {"type", "event", "at", "offset_minutes", "weekdays", "repeat"}
         event = trigger.get("event", "fixed")
+        scheduled_at = trigger.get("at")
         if set(trigger) - allowed_schedule or event not in {"fixed", "sunrise", "sunset"}:
             raise ValueError("automation_schedule_invalid")
-        if event == "fixed" and (not isinstance(trigger.get("at"), str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", trigger["at"])):
+        if event == "fixed" and (not isinstance(scheduled_at, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", scheduled_at)):
             raise ValueError("automation_schedule_invalid")
         offset = trigger.get("offset_minutes", 0)
         if isinstance(offset, bool) or not isinstance(offset, int) or not -1439 <= offset <= 1439:
@@ -96,7 +97,7 @@ def validate_rule(payload: Any) -> dict[str, Any]:
         if repeat not in {"once", "daily", "weekdays", "custom"}:
             raise ValueError("automation_schedule_repeat_invalid")
         trigger = {"type": kind, "event": event, "weekdays": sorted(set(days)), "offset_minutes": offset, "repeat": repeat}
-        if event == "fixed": trigger["at"] = trigger["at"]
+        if event == "fixed": trigger["at"] = scheduled_at
     elif kind == "weather_state":
         trigger = _validate_condition(trigger)
     else:
