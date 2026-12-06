@@ -396,6 +396,78 @@ def test_schedule_and_true_state_trigger_do_not_duplicate_any_mode_run(client, m
     assert event_count == 1
 
 
+def test_bounded_scope_restores_the_selected_if_branch_after_evaluation(client, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    clock = {"epoch": datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc).timestamp()}
+
+    class MutableDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = datetime.fromtimestamp(clock["epoch"], timezone.utc).astimezone()
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+    class CompletedFuture:
+        def done(self):
+            return True
+
+    class ImmediateExecutor:
+        def submit(self, function, *args, **kwargs):
+            function(*args, **kwargs)
+            return CompletedFuture()
+
+    owner, private, _ = create_owner(client)
+    signed_in = login(client, owner, private)
+    headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+    monkeypatch.setattr(gateway, "datetime", MutableDateTime)
+    monkeypatch.setattr(gateway.user_automation.time, "time", lambda: clock["epoch"])
+    monkeypatch.setattr(gateway, "_user_automation_executor", ImmediateExecutor())
+    monkeypatch.setattr(gateway, "_user_automation_futures", {})
+    monkeypatch.setattr(gateway, "_validate_user_automation_capability", lambda rule: None)
+    calls = []
+    monkeypatch.setattr(gateway, "_execute_user_automation_action",
+                        lambda action: calls.append(action) or {"command_confirmed": True})
+
+    device_state = {"connection_state": "local_responded", "verified": True,
+                    "measurement_valid": True, "device_engine_managed": True,
+                    "status": [{"code": "switch", "value": True}]}
+    monkeypatch.setattr(gateway, "_user_automation_telemetry", lambda: {
+        "device-1": {**device_state,
+                     "observed_at": datetime.fromtimestamp(clock["epoch"], timezone.utc).isoformat()},
+        "__shelly__:shelly:shelly-device-1": {"status": {"switch:0": {"output": False}}},
+    })
+    now = datetime.fromtimestamp(clock["epoch"], timezone.utc).astimezone()
+    start = (now - timedelta(minutes=5)).strftime("%H:%M")
+    end = (now + timedelta(minutes=5)).strftime("%H:%M")
+    selected_switch = {"target_type": "shelly", "operation": "switch",
+                       "device_id": "shelly:shelly-device-1", "channel": 0, "on": True}
+    branch = {"type": "if",
+              "condition": {"type": "tuya_state", "device_id": "device-1", "code": "switch",
+                            "operator": "eq", "value": True},
+              "then": [selected_switch], "else": []}
+    response = client.post("/api/v1/automations", headers=headers, json={
+        "name": "Restaurar ramo selecionado",
+        "trigger": {"type": "tuya_state", "device_id": "device-1", "code": "switch",
+                    "operator": "eq", "value": True},
+        "validity": {"window": "custom", "start": start, "end": end,
+                     "conditions": [], "condition_mode": "all"},
+        "actions": [branch], "enabled": True,
+    })
+    assert response.status_code == 200, response.text
+    rule_id = response.json()["rule"]["id"]
+
+    assert gateway._run_user_automations_once()["fired"] == 1
+    with gateway.db() as conn:
+        runtime = json.loads(conn.execute("SELECT runtime_json FROM user_automation_rules WHERE id=?",
+                                          (rule_id,)).fetchone()[0])
+    assert runtime["scope_actions"] == [selected_switch]
+    assert calls == [selected_switch]
+
+    clock["epoch"] += 20 * 60
+    assert gateway._run_user_automations_once()["fired"] == 1
+    assert calls[-1] == {**selected_switch, "on": False}
+
+
 def test_manual_run_endpoint_rejects_automatic_rules(client):
     owner, private, _ = create_owner(client)
     signed_in = login(client, owner, private)
