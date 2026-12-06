@@ -52,14 +52,17 @@ test("Owner menu exposes rule simulation, ordered actions, and execution history
   assert.match(app, /Nenhum comando foi enviado/);
 });
 
-test("automation prototype exposes navigable tap and Tuya status menus without saving", () => {
+test("automation builder exposes supported manual and Tuya status triggers", () => {
   assert.match(app, /data-automation-menu="create"/);
   assert.match(app, /TOCAR PARA EXECUTAR/);
   assert.match(app, /QUANDO O STATUS DO DISPOSITIVO MUDA/);
   assert.match(app, /status-functions:/);
   assert.match(app, /status-value:/);
   assert.match(app, /A Cloud declarou um valor booleano, mas não forneceu um range explícito/);
-  assert.match(app, /automation-prototype-save" disabled/);
+  assert.match(app, /type:"manual"/);
+  assert.match(app, /data-user-auto="run"/);
+  assert.match(app, /runGatewayUserAutomation/);
+  assert.match(app, /location.*Indisponível/s);
 });
 
 test("Tuya status selector uses Portuguese capability names and hides technical schema metadata", () => {
@@ -93,17 +96,19 @@ test("Tuya automation condition preview supports operators, range input, multipl
   assert.match(app, /"status-next"/);
   assert.match(app, /data-preview-range-value/);
   assert.match(app, /automation-condition-section/);
-  assert.match(app, /Pré-visualização do submenu\. As escolhas ainda não guardam nem executam automatismos/);
+  assert.match(app, /function automationPreviewNotice\(\)\{return "";\}/);
 });
 
-test("automation Then section opens a selectable action menu and previews choices without executing them", () => {
+test("automation Then section saves configured actions and returns to the correct builder", () => {
   assert.match(app, /data-automation-menu="tap-actions" aria-label="Adicionar tarefa"/);
-  assert.match(app, /automation-tap-action-heading/);
+  assert.match(app, /automation-tap-task/);
   for (const title of ["Controlar um dispositivo", "Selecionar \/ ativar automatismos", "Atrasar a ação", "Enviar notificação", "Alterar modo de ativação"]) assert.ok(app.includes(title), `Then action ${title} is available`);
   assert.match(app, /action-select:/);
   assert.match(app, /userAutomationPreviewActions\.push\(/);
   assert.match(app, /data-automation-remove-action=/);
-  assert.match(app, /As escolhas ainda não guardam nem executam automatismos/);
+  assert.match(app, /userAutomationActionReturnView=userAutomationPreviewTrigger\?\.type==="manual"\?"tap":"status-conditions"/);
+  assert.match(app, /createGatewayUserAutomation\(payload\)/);
+  assert.match(app, /updateGatewayUserAutomation\(userAutomationEditingId,payload\)/);
 });
 
 test("automation device flow lists unique devices, then product-specific functions and typed controls", () => {
@@ -150,5 +155,5 @@ test("Agenda trigger opens navigable time, sunrise, sunset, and repeat controls 
   assert.match(app, /data-automation-offset-hours/);
   assert.match(app, /schedule-repeat-select:/);
   assert.match(app, /userAutomationMenuView=trigger==="status"\?"status-device":trigger==="schedule"\?"schedule-type":trigger==="weather"\?"condition-add":"tap"/);
-  assert.match(app, /automation-prototype-save" disabled/);
+  assert.match(app, /userAutomationPreviewTrigger&&userAutomationPreviewActions\.length/);
 });

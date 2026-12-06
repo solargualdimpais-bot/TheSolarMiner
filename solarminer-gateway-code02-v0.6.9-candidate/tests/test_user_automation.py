@@ -112,6 +112,26 @@ def test_validate_rule_accepts_weather_as_an_additional_trigger():
     assert normalized["triggers"][1] == {**weather, "value": 80.0}
 
 
+def test_validate_rule_accepts_manual_trigger_but_never_evaluates_it_automatically():
+    payload = valid_rule(trigger={"type": "manual"})
+    normalized = user_automation.validate_rule(payload)
+    assert normalized["trigger"] == {"type": "manual"}
+    assert normalized["triggers"] == [{"type": "manual"}]
+    assert user_automation.evaluate_trigger(normalized["trigger"], {}, datetime.now().astimezone()) == (False, "A aguardar execução manual")
+
+
+def test_validate_rule_rejects_manual_trigger_mixed_with_automatic_triggers():
+    payload = valid_rule(trigger={"type": "manual"}, triggers=[{"type": "manual"}, valid_rule()["trigger"]])
+    with pytest.raises(ValueError, match="automation_manual_trigger_exclusive"):
+        user_automation.validate_rule(payload)
+
+
+def test_validate_rule_rejects_manual_trigger_fields_that_could_be_misinterpreted():
+    payload = valid_rule(trigger={"type": "manual", "device_id": "device-1"})
+    with pytest.raises(ValueError, match="automation_manual_trigger_invalid"):
+        user_automation.validate_rule(payload)
+
+
 def test_validity_window_rejects_a_sunset_trigger_outside_daytime_scope():
     now = datetime(2026, 11, 9, 19, 0, tzinfo=timezone.utc)
     solar = {"__solar__": {"sunrise": "2026-11-09T07:00:00+00:00", "sunset": "2026-11-09T19:00:00+00:00"}}
