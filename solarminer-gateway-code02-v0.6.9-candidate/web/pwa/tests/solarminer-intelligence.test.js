@@ -116,6 +116,11 @@ test('PWA uses authenticated Gateway endpoints for provider setup, revocation an
   assert.match(app, /Ver pedido enviado/);
   assert.match(app, /delivery\.submitted_payload/);
   assert.match(app, /Ver conteúdo enviado/);
+  assert.match(app, /analysis_tool_failures: "uma ou mais ferramentas de evidência falharam ou foram recusadas/);
+  assert.match(app, /function intelligenceGithubSyncStatusText\(status, subject/);
+  assert.match(app, /aguarda sincronização com o GitHub/);
+  assert.match(app, /está a enviar o \$\{subject\} para o GitHub/);
+  assert.match(app, /integração com o GitHub não está configurada/);
   assert.match(app, /gateway-intelligence-apply-selected[\s\S]*?createGatewayIntelligenceUpdateBatch/);
   assert.match(app, /key\.value = ""/);
   assert.match(app, /refreshGatewayIntelligenceAnalysisSettings/);

@@ -5,18 +5,21 @@ import readline from 'node:readline';
 import { constants as fsConstants, openSync, readFileSync, fstatSync, closeSync } from 'node:fs';
 import { readdir, realpath, lstat } from 'node:fs/promises';
 import { resolve, relative, sep, extname } from 'node:path';
-import { compactScheduledToolResult, isToolAllowedForScheduledTopic, toolsForScheduledTopic } from './scheduled-analysis-policy.mjs';
+import { boundScheduledToolResult, compactScheduledToolResult, isToolAllowedForScheduledTopic,
+  MAX_SCHEDULED_SESSION_RESULT_CHARS, MAX_SCHEDULED_TOOL_RESULT_CHARS, toolsForScheduledTopic } from './scheduled-analysis-policy.mjs';
 
 const apiBase = (process.env.SOLARMINER_INTELLIGENCE_URL || 'https://127.0.0.1:8443/api/v1/intelligence').replace(/\/$/, '');
 const tokenFile = process.env.SOLARMINER_INTELLIGENCE_TOKEN_FILE || '/usr/share/solarminer/intelligence-mcp/service.token';
 const protocolVersion = '2024-11-05';
 const scheduledTopicId = process.env.SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC || '';
+let scheduledSessionResultChars = 0;
 const installedSourceRoot = process.env.SOLARMINER_GATEWAY_SOURCE_ROOT || '/opt/solarminer/current/usr/share/solarminer/source';
 const sourceExtensions = new Set(['.py', '.mjs', '.js', '.json', '.toml', '.service']);
 const sourceDirectories = new Set(['src', 'tools', 'packaging']);
 const MAX_SOURCE_FILE_BYTES = 5 * 1024 * 1024;
-const MAX_SOURCE_CHUNK_BYTES = 48_000;
-const MAX_SOURCE_LIST_ITEMS = 500;
+const MAX_SOURCE_CHUNK_BYTES = 1_000;
+const MAX_SOURCE_LIST_ITEMS = 160;
+const scheduledToolBudget = { history: 0, source_list: 0, source_reads: 0 };
 
 async function sourceTree(action, requestedPath = '', offsetBytes = 0) {
   const root = await realpath(installedSourceRoot);
@@ -54,18 +57,19 @@ async function sourceTree(action, requestedPath = '', offsetBytes = 0) {
   if (action !== 'list') throw new Error('source_action_invalid');
   const entries = [];
   async function walk(directory, depth = 0) {
-    if (depth > 8 || entries.length >= MAX_SOURCE_LIST_ITEMS) return;
+    if (depth > 8 || entries.length > MAX_SOURCE_LIST_ITEMS) return;
     for (const item of await readdir(directory, { withFileTypes: true })) {
       const full = resolve(directory, item.name);
       const itemPath = relative(root, full).split(sep).join('/');
       if (item.isSymbolicLink()) continue;
       if (item.isDirectory()) await walk(full, depth + 1);
       else if (item.isFile() && sourceExtensions.has(extname(item.name))) entries.push(itemPath);
-      if (entries.length >= MAX_SOURCE_LIST_ITEMS) break;
+      if (entries.length > MAX_SOURCE_LIST_ITEMS) break;
     }
   }
   await walk(target);
-  return { ...releaseMetadata, path: cleanPath, files: entries.sort(), truncated: entries.length >= MAX_SOURCE_LIST_ITEMS };
+  const truncated = entries.length > MAX_SOURCE_LIST_ITEMS;
+  return { ...releaseMetadata, path: cleanPath, files: entries.sort().slice(0, MAX_SOURCE_LIST_ITEMS), truncated };
 }
 
 function readServiceToken() {
@@ -147,8 +151,15 @@ async function validateIntelligenceWorkspace(args) {
 }
 
 function result(value, toolName = '') {
-  const bounded = compactScheduledToolResult(scheduledTopicId, toolName, value);
-  return { content: [{ type: 'text', text: JSON.stringify(bounded) }], structuredContent: bounded };
+  const compacted = compactScheduledToolResult(scheduledTopicId, toolName, value);
+  const remaining = MAX_SCHEDULED_SESSION_RESULT_CHARS - scheduledSessionResultChars;
+  const bounded = !scheduledTopicId ? compacted : remaining < 1000
+    ? { analysis_input_compaction: { output_was_truncated: true, context_budget_exhausted: true,
+        session_character_limit: MAX_SCHEDULED_SESSION_RESULT_CHARS } }
+    : boundScheduledToolResult(compacted, Math.min(MAX_SCHEDULED_TOOL_RESULT_CHARS, remaining));
+  const contentText = JSON.stringify(bounded);
+  if (scheduledTopicId) scheduledSessionResultChars += contentText.length;
+  return { content: [{ type: 'text', text: contentText }], structuredContent: bounded };
 }
 
 async function dispatch(message) {
@@ -167,6 +178,19 @@ async function dispatch(message) {
     }
     try {
       const args = params.arguments || {};
+      if (scheduledTopicId) {
+        let budgetKey = '';
+        if (name === 'solarminer_topic_history') budgetKey = 'history';
+        else if (name === 'solarminer_source_code' && args.action === 'list') budgetKey = 'source_list';
+        else if (name === 'solarminer_source_code' && args.action === 'read') budgetKey = 'source_reads';
+        const maximum = { history: 1, source_list: 1, source_reads: 2 }[budgetKey];
+        if (budgetKey && scheduledToolBudget[budgetKey] >= maximum) {
+          return { jsonrpc: '2.0', id, result: result({ status: 'tool_call_budget_exhausted',
+            tool: name, action: args.action || null, allowed_calls: maximum,
+            explanation: 'This scheduled evaluation has reached its evidence-call limit. Use the evidence already returned and report any remaining uncertainty.' }) };
+        }
+        if (budgetKey) scheduledToolBudget[budgetKey] += 1;
+      }
       if (name === 'solarminer_gateway_diagnostics') {
         const limit = scheduledTopicId ? 20 : (args.limit || 100);
         return { jsonrpc: '2.0', id, result: result(await readGateway(`/diagnostics?limit=${encodeURIComponent(limit)}`), name) };

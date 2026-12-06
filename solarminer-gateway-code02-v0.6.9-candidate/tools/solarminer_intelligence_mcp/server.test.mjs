@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { MAX_SCHEDULED_SESSION_RESULT_CHARS } from './scheduled-analysis-policy.mjs';
 
 const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
 
@@ -70,6 +71,8 @@ test('scheduled topic history requests the chosen seven-day window and returns s
   t.after(async () => { gateway.close(); await rm(temp, { recursive: true, force: true }); });
   const responses = await run([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
     name: 'solarminer_topic_history', arguments: { history_hours: 168 },
+  } }, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+    name: 'solarminer_topic_history', arguments: { history_hours: 168 },
   } }], { SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC: 'solar_forecast',
     SOLARMINER_INTELLIGENCE_TOKEN_FILE: tokenFile,
     SOLARMINER_INTELLIGENCE_URL: `http://127.0.0.1:${gateway.address().port}/api/v1/intelligence` });
@@ -77,6 +80,8 @@ test('scheduled topic history requests the chosen seven-day window and returns s
   assert.equal(responses[0].result.structuredContent.history_hours, 168);
   assert.equal(responses[0].result.structuredContent.energy_engine.history.production.length, 2);
   assert.equal(responses[0].result.structuredContent.history_window.since, '2026-11-27T00:00:00Z');
+  assert.equal(responses[1].result.structuredContent.status, 'tool_call_budget_exhausted');
+  assert.equal(requests.length, 1, 'the seven-day history is read only once per scheduled run');
 });
 
 test('topic history is unavailable in interactive mode and rejects out-of-range windows', async () => {
@@ -98,11 +103,13 @@ test('source reader returns bounded chunks from an allowlisted installed tree', 
   const sourceRoot = path.join(temp, 'source');
   const file = path.join(sourceRoot, 'src', 'solarminer_gateway', 'app.py');
   const token = 'd'.repeat(72);
+  const requests = [];
   await import('node:fs/promises').then(({ mkdir }) => mkdir(path.dirname(file), { recursive: true }));
   await writeFile(file, `# installed source\n${'x'.repeat(60_000)}`);
   await writeFile(tokenFile, `SOLARMINER_INTELLIGENCE_TOKEN=${token}\n`, { mode: 0o600 });
   const gateway = http.createServer((request, response) => {
     assert.equal(request.headers.authorization, `Bearer ${token}`);
+    requests.push(request.url);
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end('{"gateway":{"version":"0.6.303","package_version":"0.6.303"}}');
   });
@@ -114,15 +121,24 @@ test('source reader returns bounded chunks from an allowlisted installed tree', 
       action: 'read', path: 'src/solarminer_gateway/app.py', offset_bytes: 0,
     } } },
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'solarminer_source_code', arguments: {
-      action: 'read', path: 'src/solarminer_gateway/app.py', offset_bytes: 48_000,
+      action: 'read', path: 'src/solarminer_gateway/app.py', offset_bytes: 52_019,
+    } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'solarminer_source_code', arguments: {
+      action: 'read', path: 'src/solarminer_gateway/app.py', offset_bytes: 53_019,
     } } },
   ], { SOLARMINER_GATEWAY_SOURCE_ROOT: sourceRoot, SOLARMINER_INTELLIGENCE_TOKEN_FILE: tokenFile,
+    SOLARMINER_INTELLIGENCE_ANALYSIS_TOPIC: 'solar_forecast',
     SOLARMINER_INTELLIGENCE_URL: `http://127.0.0.1:${gateway.address().port}/api/v1/intelligence` });
-  assert.equal(responses[0].result.structuredContent.content.length, 48_000);
+  assert.equal(responses[0].result.structuredContent.content.length, 1_000);
   assert.equal(responses[0].result.structuredContent.truncated, true);
-  assert.equal(responses[0].result.structuredContent.next_offset_bytes, 48_000);
-  assert.equal(responses[1].result.structuredContent.offset_bytes, 48_000);
-  assert.equal(responses[1].result.structuredContent.truncated, false);
+  assert.equal(responses[0].result.structuredContent.next_offset_bytes, 1_000);
+  assert.equal(responses[1].result.structuredContent.offset_bytes, 52_019);
+  assert.equal(responses[1].result.structuredContent.truncated, true);
+  assert.equal(responses[2].result.structuredContent.status, 'tool_call_budget_exhausted');
+  assert.equal(requests.length, 2, 'code reads stop after two bounded source chunks');
+  assert.ok(responses.reduce((total, response) => total + response.result.content[0].text.length, 0) <= MAX_SCHEDULED_SESSION_RESULT_CHARS,
+    `all scheduled tool results in one MCP session must share a total character budget: ${responses.map(response => response.result.content[0].text.length).join(',')}`);
+  assert.equal(responses[1].result.structuredContent.analysis_input_compaction.output_was_truncated, false);
 });
 
 test('workspace validation accepts only a fixed suite and delegates execution to the isolated root broker', async t => {
