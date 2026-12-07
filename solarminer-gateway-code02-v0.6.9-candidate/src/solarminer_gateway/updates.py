@@ -240,7 +240,9 @@ def download_and_verify_package(manifest: dict[str, Any], destination_dir: str |
     digest, size = hashlib.sha256(), 0
     try:
         request = urllib.request.Request(manifest["package_url"], headers={"Accept": "application/octet-stream", "User-Agent": "SolarMiner-CODE02/0.6.9"})
-        with os.fdopen(fd, "wb") as out, open_allowed_https_url(request, allowed, timeout=20) as response:
+        # This is an inactivity timeout, not a total transfer deadline. Allow
+        # slow home uplinks and temporary pauses while retaining a finite bound.
+        with os.fdopen(fd, "wb") as out, open_allowed_https_url(request, allowed, timeout=60) as response:
             final = urllib.parse.urlparse(response.geturl())
             final_origin = normalize_https_origin(f"https://{final.hostname}" + (f":{final.port}" if final.port else "")) if final.scheme == "https" and final.hostname else ""
             if final_origin not in allowed:

@@ -22,9 +22,16 @@ def test_nginx_proxies_verify_backend_using_certificate_dns_san():
     assert 'DNS:localhost' in postinst
     # The API, static PWA, Owner console, terminal, Intelligence, and
     # long-running Deye history import each use a TLS-verified backend location.
-    assert nginx_config.count("proxy_ssl_name localhost;") == 7
+    assert nginx_config.count("proxy_ssl_name localhost;") == 8
     assert "location = /api/v1/integrations/deye-cloud/history/import" in nginx_config
     assert "proxy_read_timeout 600s;" in nginx_config
+    update_start = nginx_config.index("location = /api/v1/system/update/check {")
+    update_end = nginx_config.index("\n    }", update_start)
+    update_location = nginx_config[update_start:update_end]
+    assert "proxy_read_timeout 900s;" in update_location
+    assert "proxy_send_timeout 900s;" in update_location
+    assert "proxy_ssl_verify on;" in update_location
+    assert "proxy_ssl_name localhost;" in update_location
     ask_start = nginx_config.index("location = /api/v1/intelligence/ask {")
     ask_end = nginx_config.index("\n    }", ask_start)
     ask_location = nginx_config[ask_start:ask_end]

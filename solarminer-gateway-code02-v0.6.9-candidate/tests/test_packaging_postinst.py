@@ -107,7 +107,7 @@ def test_online_update_unit_cannot_be_killed_before_its_rollback_window():
     root = Path(__file__).parents[1] / "packaging"
     service = (root / "solarminer-update-apply@.service").read_text(encoding="utf-8")
     recovery = (root / "solarminer-recovery.service").read_text(encoding="utf-8")
-    assert "TimeoutStartSec=20min" in service
+    assert "TimeoutStartSec=40min" in service
     assert "TimeoutStartSec=5min" in recovery
 
 

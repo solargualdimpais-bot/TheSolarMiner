@@ -14,7 +14,7 @@ ExecStartPre=/usr/bin/solarminer-data-volume-check
 # Applying, restarting and, if needed, rolling back includes separate bounded
 # service operations plus the new/previous release health checks. Keep systemd
 # from killing the transaction while it is restoring a known-good release.
-TimeoutStartSec=20min
+TimeoutStartSec=40min
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
