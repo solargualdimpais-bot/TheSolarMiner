@@ -617,7 +617,12 @@ export async function startGatewayTailscale() {
 }
 export async function checkGatewayUpdate(repositoryUrl) {
   if (typeof repositoryUrl !== "string" || !repositoryUrl.trim()) throw new Error("Indica o URL do repositório GitHub.");
-  return gatewayApi("/api/v1/system/update/check", { method: "POST", body: { repository_url: repositoryUrl.trim() } });
+  const timeoutMs = 16 * 60 * 1000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try { return await gatewayApi("/api/v1/system/update/check", { method: "POST", body: { repository_url: repositoryUrl.trim() }, signal: controller.signal }); }
+  catch (error) { error.operation = "update_check"; error.timeoutMs = timeoutMs; throw error; }
+  finally { clearTimeout(timer); }
 }
 export async function readGatewayUpdateStatus() {
   const timeoutMs = 8000;

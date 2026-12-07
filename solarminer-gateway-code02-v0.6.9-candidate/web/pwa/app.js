@@ -140,7 +140,7 @@ function updateStatusMessage(result){
   if(status==="CURRENT")return `O Gateway já está atualizado${version?` com a versão ${version}`:""}.`;
   return `A atualização continua em curso${version?` para a versão ${version}`:""}.`;
 }
-async function watchGatewayUpdate({initial=null,timeoutMs=22*60*1000}={}){
+async function watchGatewayUpdate({initial=null,timeoutMs=42*60*1000}={}){
   let result=initial,started=Date.now();
   updateOperationDialog({title:"Atualização do Gateway",message:updateStatusMessage(result||{}),locked:true,progress:true});
   while(Date.now()-started<timeoutMs){
