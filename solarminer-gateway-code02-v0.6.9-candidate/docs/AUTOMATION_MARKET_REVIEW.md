@@ -27,7 +27,7 @@ When a rule with a bounded time window used an IF/ELSE action, the Gateway saved
 
 ## Remaining capability gaps and information sources
 
-- Shelly starter/condition support now uses scalar values exposed by a fresh Device Engine LAN sample (for example `switch:0.output` and `switch:0.apower`). The API advertises only values actually observed in a current sample; stale/offline readings fail closed. Hardware and firmware variation means a device only exposes the fields its local protocol response contains.
+- Shelly starter/condition support now uses scalar values exposed by a fresh Device Engine LAN sample (for example Gen2 `switch:0.output` / `switch:0.apower` and Gen1 `relays:0.ison` / `meters:0.power`). The API advertises only values actually observed in a current sample; stale/offline readings fail closed. Hardware and firmware variation means a device only exposes the fields its local protocol response contains.
 - Phone presence, alarms/emergency services, voice routines, cloud scenes, and push notifications require a real provider, credentials/device support, and their own failure/security model. A local history record is not a push notification.
 - Additional useful evidence can be retained locally from existing Device Engine snapshots: source, observed time, freshness, evaluation decision, selected branch, command confirmation, and failed step. The current rule run history already keeps bounded per-run outcomes and evaluation details; it should remain the source of truth for explaining why a rule did or did not run.
 

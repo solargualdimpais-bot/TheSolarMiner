@@ -578,9 +578,25 @@ def _state_value(device: dict[str, Any], trigger: dict[str, Any]) -> Any:
         if not isinstance(status, dict):
             return None
         component, separator, field = str(code).partition(".")
-        if not separator or not isinstance(status.get(component), dict):
+        if not separator:
             return None
-        value = status[component].get(field)
+        source = status.get(component)
+        if isinstance(source, dict):
+            value = source.get(field)
+        elif ":" in component:
+            collection, _, raw_index = component.rpartition(":")
+            source = status.get(collection)
+            if not isinstance(source, list):
+                return None
+            try:
+                index = int(raw_index)
+            except ValueError:
+                return None
+            if index < 0 or index >= len(source) or not isinstance(source[index], dict):
+                return None
+            value = source[index].get(field)
+        else:
+            return None
         if isinstance(value, float) and not math.isfinite(value):
             return None
         return value if isinstance(value, (bool, str, int, float)) else None

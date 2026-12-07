@@ -2053,20 +2053,13 @@ def _user_automation_capabilities() -> dict[str, Any]:
         shelly_view = _smart_engine_device_view("shelly", device_id)
         shelly_status = shelly_view.get("status") if shelly_view.get("measurement_valid") else None
         if isinstance(shelly_status, dict):
-            for component, fields in shelly_status.items():
-                if not isinstance(component, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}:[0-9]{1,3}", component) or not isinstance(fields, dict):
-                    continue
-                for field, value in fields.items():
-                    if not isinstance(field, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", field):
-                        continue
-                    if not isinstance(value, (bool, str, int, float)) or (isinstance(value, float) and not math.isfinite(value)):
-                        continue
-                    value_type = "boolean" if isinstance(value, bool) else "number" if isinstance(value, (int, float)) else "string"
-                    code = f"{component}.{field}"
-                    triggers.append({"id": f"shelly|{device_id}|{code}", "type": value_type,
-                        "trigger_type": "shelly_state", "provider": "shelly", "device_id": device_id,
-                        "code": code, "name": str(row["name"] or device_id)[:120],
-                        "label": f"{component} · {field}"[:100]})
+            for component, field, value in _shelly_automation_observations(shelly_status):
+                value_type = "boolean" if isinstance(value, bool) else "number" if isinstance(value, (int, float)) else "string"
+                code = f"{component}.{field}"
+                triggers.append({"id": f"shelly|{device_id}|{code}", "type": value_type,
+                    "trigger_type": "shelly_state", "provider": "shelly", "device_id": device_id,
+                    "code": code, "name": str(row["name"] or device_id)[:120],
+                    "label": f"{component} · {field}"[:100]})
         targets.append({"id": f"shelly|{device_id}|0", "type": "shelly", "device_id": device_id,
                         "device_name": str(row["name"] or device_id)[:120], "control_name": "Interruptor",
                         "channel": 0, "label": f"Shelly · {row['name']} · canal 1", "operations": ["switch", "toggle"]})
@@ -2089,6 +2082,26 @@ def _user_automation_capabilities() -> dict[str, Any]:
     return {"triggers": triggers[:5000], "targets": targets[:500],
             "schedule_supported": True, "solar_schedule_supported": solar_ready,
             "weather_supported": solar_ready, "source": "gateway_local_integrations"}
+
+
+def _shelly_automation_observations(status: dict[str, Any]):
+    """Yield scalar values from Shelly Gen2 RPC maps and normalized Gen1 arrays."""
+    for component, fields in status.items():
+        if not isinstance(component, str):
+            continue
+        if isinstance(fields, dict) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}:[0-9]{1,3}", component):
+            indexed_fields = [(component, field, value) for field, value in fields.items()]
+        elif component in {"relays", "meters", "emeters", "lights", "inputs"} and isinstance(fields, list):
+            indexed_fields = [(f"{component}:{index}", field, value)
+                              for index, item in enumerate(fields[:128]) if isinstance(item, dict)
+                              for field, value in item.items()]
+        else:
+            continue
+        for component_id, field, value in indexed_fields:
+            if (isinstance(field, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", field)
+                    and isinstance(value, (bool, str, int, float))
+                    and not (isinstance(value, float) and not math.isfinite(value))):
+                yield component_id, field, value
 
 
 def _execute_user_automation_action(action: dict[str, Any]) -> dict[str, Any]:

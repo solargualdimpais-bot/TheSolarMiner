@@ -42,6 +42,15 @@ def test_shelly_automation_telemetry_preserves_component_status(monkeypatch):
     assert telemetry["__shelly__:plug-1"]["status"] == sample["status"]
 
 
+def test_shelly_gen1_automation_catalog_flattens_only_reported_scalars():
+    rows = list(gateway._shelly_automation_observations({
+        "relays": [{"ison": True}], "meters": [{"power": 8.5}], "unknown": [{"state": True}],
+    }))
+    assert ("relays:0", "ison", True) in rows
+    assert ("meters:0", "power", 8.5) in rows
+    assert not any(row[0] == "unknown:0" for row in rows)
+
+
 def sig(private, text):
     return private.sign(text.encode()).hex()
 

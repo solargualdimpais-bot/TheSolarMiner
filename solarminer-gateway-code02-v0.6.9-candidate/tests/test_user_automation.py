@@ -257,6 +257,18 @@ def test_shelly_state_fails_closed_for_missing_or_stale_local_sample():
     assert user_automation.evaluate_trigger(trigger, telemetry, now)[0] is False
 
 
+def test_shelly_gen1_array_state_is_read_by_component_index():
+    trigger = {"type": "shelly_state", "device_id": "shelly-gen1",
+               "code": "relays:0.ison", "operator": "eq", "value": True}
+    telemetry = {"__shelly__:shelly-gen1": {
+        "connection_state": "local_responded", "verified": True,
+        "device_engine_managed": True, "measurement_valid": True,
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "status": {"relays": [{"ison": True}], "meters": [{"power": 24.0}]},
+    }}
+    assert user_automation.evaluate_trigger(trigger, telemetry, datetime.now().astimezone())[0] is True
+
+
 def test_validate_rule_accepts_starter_list_without_legacy_single_trigger_field():
     payload = valid_rule()
     payload["triggers"] = [payload.pop("trigger")]

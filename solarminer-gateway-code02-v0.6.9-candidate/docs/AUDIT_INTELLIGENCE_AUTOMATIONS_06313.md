@@ -10,7 +10,7 @@ Os padrões compatíveis são: separar gatilhos de condições e ações; valida
 
 ## Defeitos concretos encontrados e correção
 
-1. **Shelly não podia iniciar nem condicionar regras.** O Device Engine já recolhia estados Shelly e o editor já podia atuar sobre estes dispositivos, mas o catálogo de gatilhos só publicava Tuya e meteorologia. O avaliador também convertia estados Shelly no formato de componentes para uma lista vazia. O candidato agora anuncia os campos escalares realmente observados em amostra LAN recente, valida `shelly_state`, conserva o formato de componentes e avalia condições/execuções pelo valor lido. A PWA guarda e reabre o tipo Shelly sem o converter em Tuya.
+1. **Shelly não podia iniciar nem condicionar regras.** O Device Engine já recolhia estados Shelly e o editor já podia atuar sobre estes dispositivos, mas o catálogo de gatilhos só publicava Tuya e meteorologia. O avaliador também convertia estados Shelly no formato de componentes para uma lista vazia. O candidato agora anuncia campos escalares observados em amostra LAN recente nos formatos RPC Gen2 e arrays Gen1, valida `shelly_state`, conserva a estrutura de componentes e avalia condições/execuções pelo valor lido. A PWA guarda e reabre o tipo Shelly sem o converter em Tuya.
 2. **Dados offline/desatualizados não podem iniciar uma regra.** O novo percurso exige os mesmos marcadores locais de integridade e atualidade usados pelo Device Engine. Ausência ou amostra inválida falha fechada; não há fallback para Cloud nem inferência de estado.
 
 ## Intelligence: capacidades e limites verificados
@@ -32,7 +32,7 @@ A validação do workflow de release anterior falhou por uma asserção de teste
 
 ## Testes deste candidato
 
-- Motor de automatismos: 39 testes passaram em Python 3.12.
+- Motor de automatismos: 40 testes passaram em Python 3.12.
 - PWA: 222 testes passaram em Node 24.
 - MCP/Intelligence: 40 testes passaram em Node 24.
 - `py_compile` de `user_automation.py` e `app.py`: passou.
