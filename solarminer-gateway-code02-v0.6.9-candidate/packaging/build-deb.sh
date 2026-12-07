@@ -186,7 +186,7 @@ cp "$ROOT/docs/CHANGELOG_V06300.md" "$STAGE/usr/share/doc/solarminer-gateway/CHA
 cp "$ROOT/docs/CHANGELOG_V06301.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V06301.md"
 cp "$ROOT/docs/CHANGELOG_V06302.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V06302.md"
 cp "$ROOT/docs/CHANGELOG_V06303.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V06303.md"
-cp "$ROOT/docs/CHANGELOG_V06312.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V06312.md"
+cp "$ROOT/docs/CHANGELOG_V06313.md" "$STAGE/usr/share/doc/solarminer-gateway/CHANGELOG_V06313.md"
 cp "$ROOT/docs/SOURCE_PROVENANCE.md" "$STAGE/usr/share/doc/solarminer-gateway/SOURCE_PROVENANCE.md"
 cp "$ROOT/packaging/catalog/catalog.json" "$STAGE/usr/share/solarminer/catalog.json"
 cp "$ROOT/packaging/catalog/catalog.sig" "$STAGE/usr/share/solarminer/catalog.sig"

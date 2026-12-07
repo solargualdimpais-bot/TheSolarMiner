@@ -32,6 +32,16 @@ def keypair():
     return private, public
 
 
+def test_shelly_automation_telemetry_preserves_component_status(monkeypatch):
+    sample = {"status": {"switch:0": {"output": True, "apower": 12.5}},
+              "observed_at": time.time(), "last_attempt_at": time.time()}
+    monkeypatch.setattr(gateway, "_smart_engine_snapshot", lambda: {"devices": {"shelly:plug-1": sample}})
+    monkeypatch.setattr(gateway, "_smart_engine_device_view", lambda *_args, **_kwargs: {
+        "lan_online": True, "measurement_valid": True})
+    telemetry = gateway._smart_engine_automation_telemetry()
+    assert telemetry["__shelly__:plug-1"]["status"] == sample["status"]
+
+
 def sig(private, text):
     return private.sign(text.encode()).hex()
 

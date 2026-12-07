@@ -73,7 +73,7 @@ from . import system_components
 from .error_reporting import install_error_queue_handler
 
 VERSION = "0.6.0"  # Public API compatibility contract; package version is tracked separately.
-PACKAGE_VERSION = "0.6.312"
+PACKAGE_VERSION = "0.6.313"
 DATA_DIR = Path(os.environ.get("SOLARMINER_DATA_DIR", "/var/lib/solarminer"))
 DB_PATH = Path(os.environ.get("SOLARMINER_DB_PATH", str(DATA_DIR / "gateway.db")))
 INTELLIGENCE_LOCAL_TOKEN_PATH = Path(os.environ.get("SOLARMINER_INTELLIGENCE_CLIENT_TOKEN_FILE", "/etc/solarminer/intelligence-client.token"))
@@ -2050,6 +2050,23 @@ def _user_automation_capabilities() -> dict[str, Any]:
                 str(row["device_type"] or "").lower() in {"smart_blugw", "smart_gateway"}):
             continue
         device_id = str(row["device_id"])
+        shelly_view = _smart_engine_device_view("shelly", device_id)
+        shelly_status = shelly_view.get("status") if shelly_view.get("measurement_valid") else None
+        if isinstance(shelly_status, dict):
+            for component, fields in shelly_status.items():
+                if not isinstance(component, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}:[0-9]{1,3}", component) or not isinstance(fields, dict):
+                    continue
+                for field, value in fields.items():
+                    if not isinstance(field, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", field):
+                        continue
+                    if not isinstance(value, (bool, str, int, float)) or (isinstance(value, float) and not math.isfinite(value)):
+                        continue
+                    value_type = "boolean" if isinstance(value, bool) else "number" if isinstance(value, (int, float)) else "string"
+                    code = f"{component}.{field}"
+                    triggers.append({"id": f"shelly|{device_id}|{code}", "type": value_type,
+                        "trigger_type": "shelly_state", "provider": "shelly", "device_id": device_id,
+                        "code": code, "name": str(row["name"] or device_id)[:120],
+                        "label": f"{component} · {field}"[:100]})
         targets.append({"id": f"shelly|{device_id}|0", "type": "shelly", "device_id": device_id,
                         "device_name": str(row["name"] or device_id)[:120], "control_name": "Interruptor",
                         "channel": 0, "label": f"Shelly · {row['name']} · canal 1", "operations": ["switch", "toggle"]})
@@ -2752,6 +2769,8 @@ def _smart_engine_automation_telemetry() -> dict[str, dict[str, Any]]:
             "connection_state": "local_responded" if view.get("lan_online") else "offline",
             "verified": bool(view.get("lan_online")),
             "measurement_valid": bool(view.get("measurement_valid")),
+            # Shelly reports component-keyed dictionaries; preserve this shape
+            # so its local values can be used by automation starters/conditions.
             "status": raw.get("status") if isinstance(raw.get("status"), (dict, list)) else [],
             "observed_at": raw.get("observed_at"),
             "last_attempt_at": raw.get("last_attempt_at"),
@@ -5129,7 +5148,7 @@ def _validate_user_automation_capability(rule: dict[str, Any]) -> None:
             else:
                 yield action
     for item in rule.get("triggers", [trigger]):
-        if item["type"] == "tuya_state" and not any(cap["device_id"] == item["device_id"] and cap["code"] == item["code"] for cap in caps["triggers"]):
+        if item["type"] in {"tuya_state", "shelly_state"} and not any(cap["device_id"] == item["device_id"] and cap["code"] == item["code"] and cap.get("trigger_type", "tuya_state") == item["type"] for cap in caps["triggers"]):
             raise HTTPException(422, "automation_trigger_not_available_locally")
         if item["type"] == "schedule" and item.get("event") in {"sunrise", "sunset"} and not caps.get("solar_schedule_supported"):
             raise HTTPException(422, "automation_solar_schedule_not_available")
@@ -5137,7 +5156,7 @@ def _validate_user_automation_capability(rule: dict[str, Any]) -> None:
             raise HTTPException(422, "automation_weather_not_available")
     conditions = [*rule.get("conditions", []), *rule.get("validity", {}).get("conditions", [])]
     for item in (leaf for condition in conditions for leaf in condition_leaves(condition)):
-        if item["type"] == "tuya_state" and not any(cap["device_id"] == item["device_id"] and cap["code"] == item["code"] for cap in caps["triggers"]):
+        if item["type"] in {"tuya_state", "shelly_state"} and not any(cap["device_id"] == item["device_id"] and cap["code"] == item["code"] and cap.get("trigger_type", "tuya_state") == item["type"] for cap in caps["triggers"]):
             raise HTTPException(422, "automation_condition_not_available_locally")
         if item["type"] == "weather_state" and not caps.get("weather_supported"):
             raise HTTPException(422, "automation_weather_not_available")

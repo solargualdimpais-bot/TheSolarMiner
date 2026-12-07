@@ -39,6 +39,13 @@ test("manual actions are saved and dispatched through the Gateway runner", () =>
   assert.match(engine, /automation_disabled/);
 });
 
+test("automation trigger editor preserves provider type for Shelly local states", () => {
+  assert.match(pwa, /source\.trigger_type\|\|"tuya_state"/);
+  assert.match(pwa, /item\.trigger_type\|\|"tuya_state"/);
+  assert.match(schema, /shelly_state/);
+  assert.match(engine, /shelly_state/);
+});
+
 test("unsupported starters are visibly disabled instead of appearing executable", () => {
   for (const text of ["o Gateway não recebe eventos de localização", "não existe integração de alarme", "não existe fonte local de alertas de emergência", "row.disabled?`<span class=\"source-tag\">Indisponível</span>", "Não envia notificações push para o telemóvel."]) {
     assert.ok(pwa.includes(text), `missing ${text}`);
