@@ -106,9 +106,9 @@ test("Intelligence status explains malformed Ollama runtime responses", () => {
 });
 
 test("new PWA static cache version is changed and USB limitations are documented", () => {
-  assert.match(serviceWorker, /the-solar-miner-static-v0\.5\.230-automation-actions/);
+  assert.match(serviceWorker, /the-solar-miner-static-v0\.5\.231-shelly-automation-triggers/);
   assert.match(serviceWorker, /\.\/favorite-list\.js/);
-  assert.match(manifest, /v0\.5\.230/);
+  assert.match(manifest, /v0\.5\.231/);
   assert.equal(packageJson.version, "0.5.231");
   assert.doesNotMatch(html, /gateway-update-refresh|Atualizar estado/);
   assert.doesNotMatch(app, /gateway-update-refresh/);
