@@ -90,7 +90,7 @@ jobs:
           grep -q 'system_components_version' src/solarminer_gateway/system_update_pipeline.py
           grep -q 'system_components_backup' src/solarminer_gateway/system_update_pipeline.py
           grep -q 'HEALTH_CHECK_TIMEOUT_SECONDS = 180' src/solarminer_gateway/system_update_pipeline.py
-          grep -q '^TimeoutStartSec=20min$' packaging/solarminer-update-apply@.service
+          grep -q '^TimeoutStartSec=40min$' packaging/solarminer-update-apply@.service
           grep -q 'initialize_installed_manifest' packaging/postinst
           grep -q 'usb-repair-in-progress' packaging/postinst
           grep -q 'usb-repair-in-progress' packaging/repair-existing-from-usb.sh
