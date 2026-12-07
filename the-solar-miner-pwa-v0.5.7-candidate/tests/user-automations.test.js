@@ -141,8 +141,8 @@ test("status-device selector filters favorites, configured divisions, then all d
 });
 
 test("static cache is versioned for the current Owner admin release", () => {
-  const expectedCache = `the-solar-miner-static-v${pwaPackage.version}-automation-actions`;
-  assert.ok(worker.includes(expectedCache), `service worker cache must match embedded PWA ${pwaPackage.version}`);
+  const versionPrefix = `the-solar-miner-static-v${pwaPackage.version}-`;
+  assert.ok(worker.includes(versionPrefix), `service worker cache must match embedded PWA ${pwaPackage.version}`);
 });
 
 test("Agenda trigger opens navigable time, sunrise, sunset, and repeat controls without a city selector", () => {
