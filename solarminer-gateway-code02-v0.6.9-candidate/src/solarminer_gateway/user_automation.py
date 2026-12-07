@@ -69,12 +69,13 @@ def validate_rule(payload: Any) -> dict[str, Any]:
         if set(trigger) != {"type"}:
             raise ValueError("automation_manual_trigger_invalid")
         trigger = {"type": "manual"}
-    elif kind == "tuya_state":
+    elif kind in {"tuya_state", "shelly_state"}:
         if set(trigger) - {"type", "device_id", "code", "operator", "value", "for_seconds"}:
             raise ValueError("automation_trigger_fields_invalid")
         if not isinstance(trigger.get("device_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", trigger["device_id"]):
             raise ValueError("automation_trigger_device_invalid")
-        if not isinstance(trigger.get("code"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", trigger["code"]):
+        code_pattern = r"[A-Za-z0-9_-]{1,64}" if kind == "tuya_state" else r"[A-Za-z0-9_.:-]{1,96}"
+        if not isinstance(trigger.get("code"), str) or not re.fullmatch(code_pattern, trigger["code"]):
             raise ValueError("automation_trigger_code_invalid")
         if trigger.get("operator") not in OPERATORS:
             raise ValueError("automation_trigger_operator_invalid")
@@ -329,11 +330,12 @@ def _validate_trigger(trigger: Any) -> dict[str, Any]:
         result = {"type": "schedule", "event": event, "offset_minutes": offset, "weekdays": sorted(set(days)), "repeat": repeat}
         if event == "fixed": result["at"] = trigger["at"]
         return result
-    if kind == "tuya_state":
+    if kind in {"tuya_state", "shelly_state"}:
         allowed = {"type", "device_id", "code", "operator", "value", "for_seconds"}
         if set(trigger) - allowed or not isinstance(trigger.get("device_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", trigger["device_id"]):
             raise ValueError("automation_trigger_device_invalid")
-        if not isinstance(trigger.get("code"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", trigger["code"]):
+        code_pattern = r"[A-Za-z0-9_-]{1,64}" if kind == "tuya_state" else r"[A-Za-z0-9_.:-]{1,96}"
+        if not isinstance(trigger.get("code"), str) or not re.fullmatch(code_pattern, trigger["code"]):
             raise ValueError("automation_trigger_code_invalid")
         if trigger.get("operator") not in OPERATORS: raise ValueError("automation_trigger_operator_invalid")
         value, duration = trigger.get("value"), trigger.get("for_seconds", 0)
@@ -366,7 +368,7 @@ def _validate_condition(condition: Any, depth: int = 0, budget: list[int] | None
         if set(condition) != {"type", "condition"}:
             raise ValueError("automation_condition_group_invalid")
         return {"type": "not", "condition": _validate_condition(condition["condition"], depth + 1, budget)}
-    if condition.get("type") == "tuya_state":
+    if condition.get("type") in {"tuya_state", "shelly_state"}:
         return _validate_trigger(condition)
     if condition.get("type") == "weather_state":
         if set(condition) != {"type", "field", "operator", "value"} or condition.get("field") not in {"temperature_c", "apparent_temperature_c", "relative_humidity_percent", "cloud_cover_percent", "wind_speed_kmh", "weather_code"} or condition.get("operator") not in OPERATORS:
@@ -390,7 +392,7 @@ def evaluate_condition(condition: dict[str, Any], telemetry: dict[str, Any], now
         # NOT inverted the evaluator's fail-closed False result.
         return (isinstance(child, dict) and _condition_has_evidence(child, telemetry, now)
                 and not evaluate_condition(child, telemetry, now))
-    if condition.get("type") == "tuya_state":
+    if condition.get("type") in {"tuya_state", "shelly_state"}:
         return evaluate_trigger(condition, telemetry, now)[0]
     if condition.get("type") == "weather_state":
         weather = telemetry.get("__weather__")
@@ -415,14 +417,13 @@ def _condition_has_evidence(condition: dict[str, Any], telemetry: dict[str, Any]
     if kind == "not":
         child = condition.get("condition")
         return isinstance(child, dict) and _condition_has_evidence(child, telemetry, now)
-    if kind == "tuya_state":
-        device = telemetry.get(condition.get("device_id"))
+    if kind in {"tuya_state", "shelly_state"}:
+        device = _state_device(condition, telemetry)
         if (not isinstance(device, dict) or device.get("connection_state") != "local_responded"
                 or device.get("verified") is not True or device.get("device_engine_managed") is not True
                 or device.get("measurement_valid") is not True):
             return False
-        status = device.get("status") if isinstance(device.get("status"), list) else []
-        return any(isinstance(row, dict) and row.get("code") == condition.get("code") for row in status)
+        return _state_value(device, condition) is not None
     if kind == "weather_state":
         weather = telemetry.get("__weather__")
         if not isinstance(weather, dict) or not _finite_number(weather.get(condition.get("field"))):
@@ -535,11 +536,14 @@ def evaluate_trigger(trigger: dict[str, Any], telemetry: dict[str, Any], now: da
             return False, "Fora do horário configurado"
         ready = True
         return ready, "Agendado" if ready else "Fora do horário configurado"
-    item = telemetry.get(trigger["device_id"])
+    if trigger.get("type") not in {"tuya_state", "shelly_state"}:
+        raise ValueError("automation_trigger_type_unsupported")
+    item = _state_device(trigger, telemetry)
     if (not isinstance(item, dict) or item.get("connection_state") != "local_responded"
             or item.get("verified") is not True or item.get("device_engine_managed") is not True
             or item.get("measurement_valid") is not True):
-        return False, "Equipamento Tuya sem leitura LAN confirmada"
+        provider = "Tuya" if trigger.get("type") == "tuya_state" else "Shelly"
+        return False, f"Equipamento {provider} sem leitura LAN confirmada"
     stamp = item.get("observed_at") or item.get("last_attempt_at")
     try:
         parsed = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
@@ -552,12 +556,54 @@ def evaluate_trigger(trigger: dict[str, Any], telemetry: dict[str, Any], now: da
     # five-latency deadline. Do not replace that policy with a fixed timeout.
     if age < -5:
         return False, "Leitura Tuya desatualizada"
-    status = item.get("status") if isinstance(item.get("status"), list) else []
-    row = next((entry for entry in status if isinstance(entry, dict) and entry.get("code") == trigger["code"]), None)
-    if row is None:
+    value = _state_value(item, trigger)
+    if value is None:
         return False, "Código Tuya ainda não foi observado"
-    matched = _operator(row.get("value"), trigger["operator"], trigger["value"])
+    matched = _operator(value, trigger["operator"], trigger["value"])
     return matched, "Condição verdadeira" if matched else "Condição falsa"
+
+
+def _state_device(trigger: dict[str, Any], telemetry: dict[str, Any]) -> dict[str, Any] | None:
+    key = trigger.get("device_id")
+    if trigger.get("type") == "shelly_state":
+        key = f"__shelly__:{key}"
+    device = telemetry.get(key)
+    return device if isinstance(device, dict) else None
+
+
+def _state_value(device: dict[str, Any], trigger: dict[str, Any]) -> Any:
+    code = trigger.get("code")
+    status = device.get("status")
+    if trigger.get("type") == "shelly_state":
+        if not isinstance(status, dict):
+            return None
+        component, separator, field = str(code).partition(".")
+        if not separator:
+            return None
+        source = status.get(component)
+        if isinstance(source, dict):
+            value = source.get(field)
+        elif ":" in component:
+            collection, _, raw_index = component.rpartition(":")
+            source = status.get(collection)
+            if not isinstance(source, list):
+                return None
+            try:
+                index = int(raw_index)
+            except ValueError:
+                return None
+            if index < 0 or index >= len(source) or not isinstance(source[index], dict):
+                return None
+            value = source[index].get(field)
+        else:
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value if isinstance(value, (bool, str, int, float)) else None
+    if isinstance(status, list):
+        row = next((entry for entry in status if isinstance(entry, dict) and entry.get("code") == code), None)
+        return row.get("value") if row else None
+    return None
 
 
 def schedule_occurrence(trigger: dict[str, Any], telemetry: dict[str, Any], now: datetime,

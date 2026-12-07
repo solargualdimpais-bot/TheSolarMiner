@@ -2,7 +2,7 @@
   "id": ".",
   "name": "The Solar Miner",
   "short_name": "Solar Miner",
-  "description": "The Solar Miner PWA v0.5.230: ações compostas, esperas, repetições e execução paralela dos automatismos.",
+  "description": "The Solar Miner PWA v0.5.231: ações compostas, esperas, repetições e execução paralela dos automatismos.",
   "lang": "pt-PT",
   "start_url": "./",
   "scope": "./",

@@ -1,6 +1,6 @@
 # Automation market review and SolarMiner comparison
 
-Reviewed 2026-12-06 against the current Gateway 0.6.310 implementation and official platform documentation. This is a comparison of public functionality, not reverse engineering of proprietary internals.
+Reviewed 2026-12-07 against the current Gateway 0.6.313 implementation and official platform documentation. This is a comparison of public functionality and observable SolarMiner behavior, not reverse engineering of proprietary internals.
 
 ## Reference patterns
 
@@ -15,7 +15,7 @@ Reviewed 2026-12-06 against the current Gateway 0.6.310 implementation and offic
 
 ## What the Gateway already provides
 
-- Persistent, Gateway-local rules with manual, fixed-time, sunrise/sunset, Tuya-state and weather starters.
+- Persistent, Gateway-local rules with manual, fixed-time, sunrise/sunset, Tuya-state, Shelly-state and weather starters.
 - Multiple starters with any/all logic; nested AND/OR/NOT conditions; time windows and additional validity conditions.
 - IF/ELSE, bounded waits, delays, repeats, safe parallel device commands, local execution-history notices, and actions to control Tuya/Shelly devices or other rules.
 - Owner authorization, local-only device control, freshness checks, a single in-flight sequence per rule, durable action queues, retries, and bounded execution history with per-run trigger/condition evidence.
@@ -27,15 +27,15 @@ When a rule with a bounded time window used an IF/ELSE action, the Gateway saved
 
 ## Remaining capability gaps and information sources
 
-- Shelly readings are already present in the Gateway's local telemetry snapshot and Shelly can be an action target, but the rule trigger/condition catalog currently exposes Tuya and weather states only. Adding Shelly state starters is a useful next compatible extension, but needs its own schema, freshness rules, capability enumeration and PWA selector tests before claiming support.
+- Shelly starter/condition support now uses scalar values exposed by a fresh Device Engine LAN sample (for example Gen2 `switch:0.output` / `switch:0.apower` and Gen1 `relays:0.ison` / `meters:0.power`). The API advertises only values actually observed in a current sample; stale/offline readings fail closed. Hardware and firmware variation means a device only exposes the fields its local protocol response contains.
 - Phone presence, alarms/emergency services, voice routines, cloud scenes, and push notifications require a real provider, credentials/device support, and their own failure/security model. A local history record is not a push notification.
 - Additional useful evidence can be retained locally from existing Device Engine snapshots: source, observed time, freshness, evaluation decision, selected branch, command confirmation, and failed step. The current rule run history already keeps bounded per-run outcomes and evaluation details; it should remain the source of truth for explaining why a rule did or did not run.
 
 ## Official references
 
-- Home Assistant: [Automation triggers](https://www.home-assistant.io/docs/automation/trigger/), [conditions](https://www.home-assistant.io/docs/automation/condition/), [testing and traces](https://www.home-assistant.io/docs/automation/testing/).
-- SmartThings: [Getting started with automations](https://developer.smartthings.com/docs/automations/getting-started-with-automations/).
-- Apple: [Create scenes and automations with Home](https://support.apple.com/en-us/102313).
-- Google: [Create advanced home automations with the script editor](https://support.google.com/googlehome/answer/13323253?hl=en).
+- Home Assistant: [Automation triggers](https://www.home-assistant.io/docs/automation/trigger/), [conditions](https://www.home-assistant.io/docs/automation/condition/), [modes](https://www.home-assistant.io/docs/automation/modes), [testing and traces](https://www.home-assistant.io/docs/automation/testing/).
+- SmartThings: [Rules](https://developer.smartthings.com/docs/automations/rules) and [getting started](https://developer.smartthings.com/docs/automations/getting-started-with-automations/).
+- Apple: [Use automations in Home](https://support.apple.com/en-gb/guide/iphone/iph6d50ec543/27/ios/27).
+- Google: [Supported starters, conditions and actions](https://support.google.com/googlehome/answer/15684394?hl=en-VC).
 - Amazon Alexa: [Create a routine](https://digprjsurvey.amazon.com/csad/help/node/G2PYLKJN3XVZ55EQ) and [What routines can do](https://digprjsurvey.amazon.com/csad/help/node/GJWYQVSUF3W9V7N9).
 - Tuya: [Scene Linkage](https://developer.tuya.com/en/docs/iot/Scenario-connection-settings?id=Kbr989qepvih9).

@@ -1,6 +1,6 @@
 {
   "name": "solarminer-intelligence-runtime",
-  "version": "0.6.312",
+  "version": "0.6.313",
   "private": true,
   "description": "Pinned OpenClaude and SolarMiner MCP runtime dependencies",
   "dependencies": {

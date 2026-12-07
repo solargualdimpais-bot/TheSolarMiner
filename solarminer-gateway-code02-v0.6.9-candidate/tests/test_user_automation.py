@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -226,6 +226,47 @@ def test_validate_rule_accepts_weather_as_an_additional_trigger():
     weather = {"type": "weather_state", "field": "relative_humidity_percent", "operator": "gte", "value": 80}
     normalized = user_automation.validate_rule(valid_rule(triggers=[valid_rule()["trigger"], weather], trigger_mode="all"))
     assert normalized["triggers"][1] == {**weather, "value": 80.0}
+
+
+def test_shelly_local_state_can_trigger_and_gate_automation():
+    trigger = {"type": "shelly_state", "device_id": "shelly-device-1",
+               "code": "switch:0.output", "operator": "eq", "value": True, "for_seconds": 0}
+    rule = user_automation.validate_rule(valid_rule(trigger=trigger, conditions=[trigger]))
+    telemetry = {"__shelly__:shelly-device-1": {
+        "connection_state": "local_responded", "verified": True,
+        "device_engine_managed": True, "measurement_valid": True,
+        "observed_at": datetime.now().astimezone().isoformat(),
+        "status": {"switch:0": {"output": True, "apower": 12.5}},
+    }}
+    now = datetime.now().astimezone()
+    assert user_automation.evaluate_trigger(rule["trigger"], telemetry, now)[0] is True
+    assert user_automation.evaluate_condition(rule["conditions"][0], telemetry, now) is True
+
+
+def test_shelly_state_fails_closed_for_missing_or_stale_local_sample():
+    trigger = {"type": "shelly_state", "device_id": "shelly-device-1",
+               "code": "switch:0.output", "operator": "eq", "value": True}
+    now = datetime.now().astimezone()
+    assert user_automation.evaluate_trigger(trigger, {}, now)[0] is False
+    telemetry = {"__shelly__:shelly-device-1": {
+        "connection_state": "offline", "verified": False,
+        "device_engine_managed": True, "measurement_valid": False,
+        "observed_at": (now - timedelta(minutes=10)).isoformat(),
+        "status": {"switch:0": {"output": True}},
+    }}
+    assert user_automation.evaluate_trigger(trigger, telemetry, now)[0] is False
+
+
+def test_shelly_gen1_array_state_is_read_by_component_index():
+    trigger = {"type": "shelly_state", "device_id": "shelly-gen1",
+               "code": "relays:0.ison", "operator": "eq", "value": True}
+    telemetry = {"__shelly__:shelly-gen1": {
+        "connection_state": "local_responded", "verified": True,
+        "device_engine_managed": True, "measurement_valid": True,
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "status": {"relays": [{"ison": True}], "meters": [{"power": 24.0}]},
+    }}
+    assert user_automation.evaluate_trigger(trigger, telemetry, datetime.now().astimezone())[0] is True
 
 
 def test_validate_rule_accepts_starter_list_without_legacy_single_trigger_field():
